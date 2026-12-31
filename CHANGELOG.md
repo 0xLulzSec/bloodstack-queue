@@ -7,6 +7,25 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Fixed
 
+- Audit fixes: lease deadlines cap at `u64::MAX - 1` in dequeue and
+  extend/heartbeat, so a saturating `now + timeout` at the end of
+  time no longer writes a WAL lease record replay itself rejects
+  (self-corruption). `Queue.fail` judges staleness at the presented
+  clock (fencing token still required) while scheduling the retry
+  from the high-water mark, so a clock jump past the deadline and
+  back no longer strands the job in `LEASED` with a false
+  `.StaleLease`. Kafka i32-array decode checks the peer-controlled
+  count by division instead of an overflowing `(count - 1) * 4`.
+  AMQP: a 0-byte content-body frame while body bytes remain is an
+  error instead of an unbounded loop; deliveries/returns that
+  interleave while awaiting a method-ok are stashed in arrival
+  order for `next_delivery` (no channel confusion, no stream
+  desync), method-oks on the wrong channel are refused, and
+  close/qos/cancel/ack/nack/reject validate the channel. SASL PLAIN
+  credentials containing NUL (or an empty user) are refused at
+  connect and in `amqp_encode_connection_start_ok`, so a crafted
+  credential cannot shift the PLAIN field boundary.
+
 - Differential-review round 4 (crafted/legacy WAL closure, control
   bytes, identifier hygiene): replay now normalizes what live
   writers cap, so a legacy or crafted record can no longer make

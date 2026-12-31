@@ -625,3 +625,46 @@ test "amqp field table ecosystem types round trip" {
     } catch { std.Malformed{..} => false }
     assert !bad_f
 }
+
+test "audit kafka i32 array count overflow refused" {
+    // Replica-node count of 2^62+1: (count-1)*4 wraps u64 to 0, so
+    // a multiply-based remaining-bytes check would pass and the
+    // decoder would loop on a hostile count. Must fail closed.
+    let body = unhex("0000000001000000000200000002740002000000000000000000000000")
+    for b in w_uvarint(4611686018427387905) { body.push(b) }
+    let refused = try {
+        kafka_decode_metadata_response_v9_body(body)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !refused
+}
+
+test "audit amqp sasl plain nul injection refused" {
+    // NUL in user/password shifts the SASL PLAIN field boundary.
+    for response in [
+        amqp_plain_response("a\u{0}b", "guest"),
+        amqp_plain_response("guest", "g\u{0}uest"),
+        amqp_plain_response("", "guest"),
+    ] {
+        let refused = try {
+            amqp_encode_connection_start_ok(AmqpConnectionStartOk {
+                client_properties: [],
+                mechanism: "PLAIN",
+                response: response.clone(),
+                locale: "en_US",
+            })?
+            true
+        } catch { std.Malformed{..} => false }
+        assert !refused
+    }
+    let ok = try {
+        amqp_encode_connection_start_ok(AmqpConnectionStartOk {
+            client_properties: [],
+            mechanism: "PLAIN",
+            response: amqp_plain_response("guest", "guest"),
+            locale: "en_US",
+        })?
+        true
+    } catch { std.Malformed{..} => false }
+    assert ok
+}

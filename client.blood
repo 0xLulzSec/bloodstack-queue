@@ -121,11 +121,24 @@ pub fn amqp_config(host: str) -> AmqpConfig {
 pub linear struct AmqpClient {
     fd: std.os.Fd
     buffer: Vec<u8> = []
+    // Deliveries/returns that interleaved while awaiting a method-ok
+    // on another channel, in arrival order; next_delivery drains
+    // these before reading the socket. Without this, an interleaved
+    // delivery was consumed as the expected ok (channel confusion)
+    // and its content frames desynchronised the stream.
+    pending: Vec<PendingAmqp> = []
     pub channel_max: u64 = 0
     pub frame_max: u64 = 0
     pub heartbeat_seconds: u64 = 0
     pub server_properties: Vec<AmqpField> = []
     pub mechanisms: str = ""
+}
+
+struct PendingAmqp {
+    delivery: Option<AmqpDelivery>
+    // Non-empty for a basic.return: reported by next_delivery in
+    // arrival order, exactly as if it had arrived there directly.
+    error: str
 }
 
 pub struct AmqpDelivery {
@@ -208,6 +221,67 @@ priv fn AmqpClient.read_method(mut c: AmqpClient) -> Result<AmqpMethod, str> nee
     }
 }
 
+// Read the method-ok answering a request on `channel`, stashing any
+// interleaved basic.deliver/basic.return (with its content) for
+// next_delivery instead of mistaking it for the ok or leaving its
+// content frames to desynchronise the stream. A method on any other
+// channel is channel confusion and is refused by name.
+priv fn AmqpClient.read_method_for(mut c: AmqpClient, channel: u64, what: str) -> Result<AmqpMethod, str> needs { std.sys.Net } {
+    loop {
+        let method = match c.read_method() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if method.class_id == AMQP_CLASS_BASIC
+            && (method.method_id == 60 || method.method_id == 50) {
+            if c.pending.len() >= 1024 {
+                return .Err("too many interleaved amqp deliveries while awaiting ${what}")
+            }
+            if method.method_id == 50 {
+                let returned = match try amqp_decode_basic_return(method) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("malformed basic.return from broker"),
+                }
+                match c.read_content(method.channel) {
+                    .Ok(_) => (),
+                    .Err(m) => return .Err(m.clone()),
+                }
+                c.pending.push(PendingAmqp {
+                    delivery: .None,
+                    error: "message returned by broker: ${returned.reply_code} ${returned.reply_text} exchange=${returned.exchange} routing_key=${returned.routing_key}",
+                })
+                continue
+            }
+            let deliver = match try amqp_decode_basic_deliver(method) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("malformed basic.deliver from broker"),
+            }
+            let (properties, body) = match c.read_content(method.channel) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m.clone()),
+            }
+            c.pending.push(PendingAmqp {
+                delivery: .Some(AmqpDelivery {
+                    channel: method.channel,
+                    consumer_tag: deliver.consumer_tag.clone(),
+                    delivery_tag: deliver.delivery_tag,
+                    redelivered: deliver.redelivered,
+                    exchange: deliver.exchange.clone(),
+                    routing_key: deliver.routing_key.clone(),
+                    properties: properties,
+                    body: body,
+                }),
+                error: "",
+            })
+            continue
+        }
+        if method.channel != channel {
+            return .Err("${what} answered on channel ${method.channel}, expected ${channel}")
+        }
+        return .Ok(method)
+    }
+}
+
 priv fn AmqpClient.send_bytes(mut c: AmqpClient, bytes: Vec<u8>, what: str) -> Result<bool, str>
     needs { std.sys.Net }
 {
@@ -234,6 +308,10 @@ pub fn amqp_connect(config: AmqpConfig) -> Result<AmqpClient, str>
 {
     if config.frame_max != 0 && config.frame_max < 4096 {
         return .Err("amqp frame_max ${config.frame_max} is below the 4096 minimum")
+    }
+    if config.username.is_empty() || config.username.contains("\u{0}")
+        || config.password.contains("\u{0}") {
+        return .Err("amqp username must be non-empty and neither credential may contain NUL (SASL PLAIN separator)")
     }
     let fd = match broker_dial(config.host, config.port, config.connect_timeout_ms) {
         .Ok(v) => v,
@@ -361,7 +439,7 @@ pub fn AmqpClient.open_channel(mut c: AmqpClient, channel: u64) -> Result<bool, 
         .Ok(_) => (),
         .Err(m) => return .Err(m.clone()),
     }
-    let method = match c.read_method() {
+    let method = match c.read_method_for(channel, "channel.open-ok") {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
@@ -377,6 +455,10 @@ pub fn AmqpClient.open_channel(mut c: AmqpClient, channel: u64) -> Result<bool, 
 pub fn AmqpClient.close_channel(mut c: AmqpClient, channel: u64) -> Result<bool, str>
     needs { std.sys.Net }
 {
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
     let bytes = match try amqp_encode_channel_close(channel, AmqpClose {
         reply_code: 200,
         reply_text: "OK",
@@ -390,7 +472,7 @@ pub fn AmqpClient.close_channel(mut c: AmqpClient, channel: u64) -> Result<bool,
         .Ok(_) => (),
         .Err(m) => return .Err(m.clone()),
     }
-    let method = match c.read_method() {
+    let method = match c.read_method_for(channel, "channel.close-ok") {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
@@ -403,6 +485,10 @@ pub fn AmqpClient.close_channel(mut c: AmqpClient, channel: u64) -> Result<bool,
 pub fn AmqpClient.qos(mut c: AmqpClient, channel: u64, prefetch_count: u64) -> Result<bool, str>
     needs { std.sys.Net }
 {
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
     let bytes = match try amqp_encode_basic_qos(channel, AmqpBasicQos {
         prefetch_size: 0,
         prefetch_count: prefetch_count,
@@ -415,7 +501,7 @@ pub fn AmqpClient.qos(mut c: AmqpClient, channel: u64, prefetch_count: u64) -> R
         .Ok(_) => (),
         .Err(m) => return .Err(m.clone()),
     }
-    let method = match c.read_method() {
+    let method = match c.read_method_for(channel, "basic.qos-ok") {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
@@ -482,7 +568,7 @@ pub fn AmqpClient.consume(mut c: AmqpClient, channel: u64, queue: str,
         .Ok(_) => (),
         .Err(m) => return .Err(m.clone()),
     }
-    let method = match c.read_method() {
+    let method = match c.read_method_for(channel, "basic.consume-ok") {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
@@ -495,6 +581,10 @@ pub fn AmqpClient.consume(mut c: AmqpClient, channel: u64, queue: str,
 pub fn AmqpClient.cancel(mut c: AmqpClient, channel: u64, consumer_tag: str) -> Result<bool, str>
     needs { std.sys.Net }
 {
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
     let bytes = match try amqp_encode_basic_cancel(channel, AmqpBasicCancel {
         consumer_tag: consumer_tag.clone(),
         no_wait: false,
@@ -506,7 +596,7 @@ pub fn AmqpClient.cancel(mut c: AmqpClient, channel: u64, consumer_tag: str) -> 
         .Ok(_) => (),
         .Err(m) => return .Err(m.clone()),
     }
-    let method = match c.read_method() {
+    let method = match c.read_method_for(channel, "basic.cancel-ok") {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
@@ -551,6 +641,13 @@ priv fn AmqpClient.read_content(mut c: AmqpClient, channel: u64)
         if frame.frame_type != AMQP_FRAME_BODY || frame.channel != channel {
             return .Err("expected amqp content body on channel ${channel}")
         }
+        if frame.payload.is_empty() {
+            // No progress toward the declared body size: a peer
+            // sending empty body frames forever would loop here
+            // without bound. A well-formed broker never sends one
+            // while body bytes remain.
+            return .Err("empty amqp content body frame on channel ${channel}")
+        }
         for b in frame.payload { body.push(b) }
         if body.len() > header.body_size {
             return .Err("amqp content body overruns declared size ${header.body_size}")
@@ -565,6 +662,17 @@ priv fn AmqpClient.read_content(mut c: AmqpClient, channel: u64)
 pub fn AmqpClient.next_delivery(mut c: AmqpClient) -> Result<AmqpDelivery, str>
     needs { std.sys.Net }
 {
+    if !c.pending.is_empty() {
+        let first = c.pending[0].clone()
+        c.pending = c.pending.slice(1, c.pending.len())
+        if !first.error.is_empty() {
+            return .Err(first.error.clone())
+        }
+        match first.delivery {
+            .Some(d) => return .Ok(d.clone()),
+            .None => return .Err("pending amqp delivery missing"),
+        }
+    }
     let method = match c.read_method() {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
@@ -603,6 +711,10 @@ pub fn AmqpClient.next_delivery(mut c: AmqpClient) -> Result<AmqpDelivery, str>
 pub fn AmqpClient.ack(mut c: AmqpClient, channel: u64, delivery_tag: u64) -> Result<bool, str>
     needs { std.sys.Net }
 {
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
     let bytes = match try amqp_encode_basic_ack(channel, AmqpBasicAck {
         delivery_tag: delivery_tag,
         multiple: false,
@@ -617,6 +729,10 @@ pub fn AmqpClient.nack(mut c: AmqpClient, channel: u64, delivery_tag: u64, reque
     -> Result<bool, str>
     needs { std.sys.Net }
 {
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
     let bytes = match try amqp_encode_basic_nack(channel, AmqpBasicNack {
         delivery_tag: delivery_tag,
         multiple: false,
@@ -632,6 +748,10 @@ pub fn AmqpClient.reject(mut c: AmqpClient, channel: u64, delivery_tag: u64, req
     -> Result<bool, str>
     needs { std.sys.Net }
 {
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
     let bytes = match try amqp_encode_basic_reject(channel, AmqpBasicReject {
         delivery_tag: delivery_tag,
         requeue: requeue,

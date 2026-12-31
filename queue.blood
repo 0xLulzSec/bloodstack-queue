@@ -444,6 +444,15 @@ fn clamp_run_at(v: u64) -> u64 {
     if v >= std.u64.MAX { std.u64.MAX - 1 } else { v }
 }
 
+// A lease deadline at u64::MAX can never be acked/failed before
+// (now_ms < deadline is unsatisfiable at the end of time) and replay
+// rejects it, so a live writer that saturates now+timeout to MAX
+// would corrupt its own WAL: the next reopen quarantines the lease
+// record it just wrote. Cap deadlines one tick earlier, like run_at.
+fn clamp_deadline(v: u64) -> u64 {
+    if v >= std.u64.MAX { std.u64.MAX - 1 } else { v }
+}
+
 // CRC-32C (Castagnoli, reflected polynomial 0x82F63B78, init and
 // final xor 0xFFFFFFFF): detects torn writes and bit corruption in a
 // record. It is not a MAC: anyone who can write the WAL can write a
@@ -2054,7 +2063,7 @@ priv fn Queue.dequeue_locked(mut q: Queue, now_ms: u64, lease_timeout_ms: u64, e
         }
         if q.next_token == std.u64.MAX { fail std.Malformed { at: 0 } }
         let token = q.next_token
-        let deadline = saturating_add(now_ms, timeout)
+        let deadline = clamp_deadline(saturating_add(now_ms, timeout))
         q.append_locked(["L", "${candidate.id}", "${token}", "${deadline}"])?
         q.next_token = token + 1
         let _ = q.mutate(candidate.id, LEASED, token, deadline, true, 0, false, "", false, false)
@@ -2105,9 +2114,17 @@ priv fn Queue.ack_locked(mut q: Queue, id: u64, lease_token: u64, now_ms: u64) -
 // .IllegalTransition, and an unknown id returns .Unknown; all three
 // write no record.
 pub fn Queue.fail(mut q: Queue, id: u64, lease_token: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Staleness is judged at the presented clock (like ack): if the
+    // clock jumped past the deadline and back, the fencing token
+    // still proves this holder owns the lease, and rejecting the
+    // fail as .StaleLease would strand the job in LEASED until the
+    // clock re-reaches the deadline. Only the retry schedule uses
+    // the high-water mark, so a rewound clock cannot make the retry
+    // instantly due in the past.
+    let presented_ms = now_ms
     let now_ms = q.fail_now(now_ms)
     let held = q.begin()?
-    let result = try { q.fail_locked(id, lease_token, now_ms, error)? } catch {
+    let result = try { q.fail_locked(id, lease_token, presented_ms, now_ms, error)? } catch {
         std.sys.IoError { kind, path } => {
             Queue.end(move held)
             fail std.sys.IoError { kind: kind, path: path }
@@ -2156,14 +2173,14 @@ fn stored_error(error: str) -> str {
     "${clean[0..cut]}${marker}"
 }
 
-priv fn Queue.fail_locked(mut q: Queue, id: u64, lease_token: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn Queue.fail_locked(mut q: Queue, id: u64, lease_token: u64, presented_ms: u64, now_ms: u64, error: str) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let error = stored_error(error)
     let found = q.find(id)
     if found is .None { return .Unknown }
     let job = found ?? q.jobs[0].clone()
     if job.state != LEASED { return .IllegalTransition }
     if lease_token == 0 || lease_token != job.lease_token
-        || now_ms >= job.lease_deadline_ms {
+        || presented_ms >= job.lease_deadline_ms {
         return .StaleLease
     }
     if job.attempts >= job.max_attempts {
@@ -2205,7 +2222,7 @@ priv fn Queue.extend_lease_locked(mut q: Queue, id: u64, lease_token: u64, now_m
     let found = q.find(id)
     if found is .None { return false }
     let job = found ?? q.jobs[0].clone()
-    let deadline = saturating_add(now_ms, extend_ms)
+    let deadline = clamp_deadline(saturating_add(now_ms, extend_ms))
     if job.state != LEASED || lease_token == 0
         || lease_token != job.lease_token
         || now_ms >= job.lease_deadline_ms

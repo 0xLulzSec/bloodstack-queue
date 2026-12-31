@@ -28,6 +28,23 @@ No release tag exists yet for this package (local development version 0.4.0), so
 Dep { name: "bloodstack_queue", source: .Path { path: "../bloodstack-queue" }, caps: [] }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-queue` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-queue"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-queue/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 ## Quick start
 
 ```blood
@@ -530,7 +547,7 @@ answered with close-ok and reported with its reply code and text.
 | `client.qos(channel, prefetch_count)` | basic.qos. |
 | `client.publish(channel, exchange, routing_key, properties, body)` / `client.publish_text(...)` | Publish, body chunked to the negotiated frame-max. No publisher-confirm wait: success means the frames were written. |
 | `client.consume(channel, queue, consumer_tag, no_ack) -> Result<str, str>` | Start consuming; returns the confirmed consumer tag. |
-| `client.next_delivery() -> Result<AmqpDelivery, str>` | Wait for a delivery (heartbeats skipped; a basic.return is consumed and reported as an error). |
+| `client.next_delivery() -> Result<AmqpDelivery, str>` | Wait for a delivery (heartbeats skipped; a basic.return is consumed and reported as an error). Deliveries that interleave while another call awaits its method-ok are stashed in arrival order and returned here first. |
 | `client.ack/nack/reject(channel, delivery_tag, ...)` | Settle a delivery. |
 | `client.cancel(channel, consumer_tag)` | Stop consuming. |
 | `client.heartbeat()` | Send a heartbeat frame. Sending them on schedule is the caller's job. |
@@ -571,7 +588,7 @@ groups, record batches, broker failover and retries.
 
 ```bash
 blood check
-blood test    # 75 tests, including deterministic AMQP/Kafka codec
+blood test    # including deterministic AMQP/Kafka codec
               # fuzz and frame/job budget caps (fuzz_tests.blood)
 cd examples && blood run     # example worker
 ```

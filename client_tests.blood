@@ -6,12 +6,28 @@ namespace bloodstack_queue
 // sends and answering as a broker would. The broker returns a summary
 // string of named checks; the client script does the same, and the
 // test asserts both summaries are clean.
+//
+// Honesty rules (wave11 CI-red lane): every broker send and encode is
+// checked by name (an encode failure or a failed send records
+// FAIL:send-<stage>, never a silent empty frame the client then waits
+// on forever), declared frame sizes are capped before waiting for the
+// body, the client dial timeout is bounded well under the test
+// deadline, and each exchange runs under a named 15s with_timeout
+// deadline: a wedged broker or client fails as FAIL:deadline-<test>
+// instead of hanging the suite. Capability surface: the package
+// declares test_caps [.Scheduler, .Net]; there is no .Dns capability
+// in Blood 0.0.28 (valid: Fs, Net, Process, Env, Stdio, Tty, Clock,
+// Random, Db, Scheduler), so Net covers the loopback dial and
+// Scheduler covers PoolTasks. No retry, no skip, no continue-on-error.
 
 fn check(summary: str, name: str, ok: bool) -> str {
     if ok { "${summary}ok:${name};" } else { "${summary}FAIL:${name};" }
 }
 
 fn fake_read_exact(fd: std.os.Fd, mut buffer: Vec<u8>, n: u64) -> Vec<u8> needs { std.sys.Net } {
+    // Cap before waiting: a desynced peer must not make the fake
+    // broker buffer (or block) without bound.
+    if n > 1048576 { return [] }
     loop {
         if buffer.len() >= n { break }
         if !broker_fill(fd, mut buffer) { return [] }
@@ -26,6 +42,7 @@ fn fake_amqp_frame(fd: std.os.Fd, mut buffer: Vec<u8>) -> Option<AmqpFrame> need
         if buffer.len() >= 7 {
             let size = buffer[3].to_u64() * 16777216 + buffer[4].to_u64() * 65536
                 + buffer[5].to_u64() * 256 + buffer[6].to_u64()
+            if size > 1048576 { return .None }
             if buffer.len() >= 7 + size + 1 {
                 let decoded = match try amqp_decode_frame(buffer, 1048576) {
                     .Ok(v) => v,
@@ -48,8 +65,14 @@ fn fake_amqp_method(fd: std.os.Fd, mut buffer: Vec<u8>) -> Option<AmqpMethod> ne
     }
 }
 
-fn fake_send(fd: std.os.Fd, bytes: Vec<u8>) needs { std.sys.Net } {
-    let _ = broker_send(fd, bytes)
+// Checked broker send: an empty frame means the encode failed
+// upstream (`?? []`), and a false send means the socket is gone.
+// Both are named failures in the broker summary, not silence.
+fn fake_send_checked(summary: str, name: str, fd: std.os.Fd, bytes: Vec<u8>) -> str
+    needs { std.sys.Net }
+{
+    if bytes.is_empty() { return check(summary, "send-${name}-encode", false) }
+    check(summary, "send-${name}", broker_send(fd, bytes))
 }
 
 // Scripted AMQP broker for the full client flow. Negotiates a small
@@ -64,7 +87,7 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     let buffer = Vec.new<u8>()
     let header = fake_read_exact(conn, mut buffer, 8)
     summary = check(summary, "protocol-header", header == amqp_protocol_header())
-    fake_send(conn, amqp_encode_connection_start(0, AmqpConnectionStart {
+    summary = fake_send_checked(summary, "connection-start", conn, amqp_encode_connection_start(0, AmqpConnectionStart {
         version_major: 0,
         version_minor: 9,
         server_properties: [amqp_field_str("product", "fake-broker")],
@@ -83,7 +106,7 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     summary = check(summary, "start-ok-response",
         start_ok.response == amqp_plain_response("guest", "guest"))
     summary = check(summary, "start-ok-locale", start_ok.locale == "en_US")
-    fake_send(conn, amqp_encode_connection_tune(AmqpConnectionTune {
+    summary = fake_send_checked(summary, "connection-tune", conn, amqp_encode_connection_tune(AmqpConnectionTune {
         channel_max: 16,
         frame_max: 8192,
         heartbeat_seconds: 30,
@@ -103,13 +126,13 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         .Err(_) => AmqpConnectionOpen { virtual_host: "" },
     }
     summary = check(summary, "open-vhost", open.virtual_host == "/")
-    fake_send(conn, amqp_encode_connection_open_ok() ?? [])
+    summary = fake_send_checked(summary, "connection-open-ok", conn, amqp_encode_connection_open_ok() ?? [])
     // A heartbeat the client must skip while waiting for channel.open-ok.
-    fake_send(conn, amqp_encode_heartbeat() ?? [])
+    summary = fake_send_checked(summary, "heartbeat", conn, amqp_encode_heartbeat() ?? [])
     let channel_open = fake_amqp_method(conn, mut buffer)
     summary = check(summary, "channel-open",
         (channel_open ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }).channel == 1)
-    fake_send(conn, amqp_encode_channel_open_ok(1) ?? [])
+    summary = fake_send_checked(summary, "channel-open-ok", conn, amqp_encode_channel_open_ok(1) ?? [])
     let qos = fake_amqp_method(conn, mut buffer)
     let qos_decoded = match try amqp_decode_basic_qos(
         qos ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
@@ -117,7 +140,27 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         .Err(_) => AmqpBasicQos { prefetch_size: 0, prefetch_count: 0, global: false },
     }
     summary = check(summary, "qos", qos_decoded.prefetch_count == 10)
-    fake_send(conn, amqp_encode_basic_qos_ok(1) ?? [])
+    // A delivery interleaves while the client awaits basic.qos-ok:
+    // it must be stashed for next_delivery, not mistaken for the ok
+    // (channel confusion) or leave content frames desynchronising
+    // the stream.
+    let props = amqp_empty_properties()
+    props.content_type = .Some("text/plain")
+    summary = fake_send_checked(summary, "basic-deliver", conn, amqp_encode_basic_deliver(1, AmqpBasicDeliver {
+        consumer_tag: "ctag-1",
+        delivery_tag: 42,
+        redelivered: false,
+        exchange: "jobs",
+        routing_key: "email",
+    }) ?? [])
+    summary = fake_send_checked(summary, "content-header", conn, amqp_encode_content_header(AmqpContentHeader {
+        channel: 1,
+        class_id: AMQP_CLASS_BASIC,
+        body_size: 9,
+        properties: props,
+    }) ?? [])
+    summary = fake_send_checked(summary, "frame", conn, amqp_encode_frame(AMQP_FRAME_BODY, 1, std.bytes.of_str("hello job")) ?? [])
+    summary = fake_send_checked(summary, "basic-qos-ok", conn, amqp_encode_basic_qos_ok(1) ?? [])
     // Published message: method, content header, chunked body frames.
     let publish = fake_amqp_method(conn, mut buffer)
     let publish_decoded = match try amqp_decode_basic_publish(
@@ -153,7 +196,9 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     }
     summary = check(summary, "publish-chunked", body_frames >= 3)
     summary = check(summary, "publish-body",
-        body.len() == 20000 && body[0] == 0u8 && body[19999u64] == (19999u64 % 251).to_u8())
+        if body.len() == 20000 {
+            body[0] == 0u8 && body[19999u64] == (19999u64 % 251).to_u8()
+        } else { false })
     // Consume, then deliver one message.
     let consume = fake_amqp_method(conn, mut buffer)
     let consume_decoded = match try amqp_decode_basic_consume(
@@ -165,23 +210,9 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         },
     }
     summary = check(summary, "consume-queue", consume_decoded.queue == "jobs")
-    fake_send(conn, amqp_encode_basic_consume_ok(1, "ctag-1") ?? [])
-    let props = amqp_empty_properties()
-    props.content_type = .Some("text/plain")
-    fake_send(conn, amqp_encode_basic_deliver(1, AmqpBasicDeliver {
-        consumer_tag: "ctag-1",
-        delivery_tag: 42,
-        redelivered: false,
-        exchange: "jobs",
-        routing_key: "email",
-    }) ?? [])
-    fake_send(conn, amqp_encode_content_header(AmqpContentHeader {
-        channel: 1,
-        class_id: AMQP_CLASS_BASIC,
-        body_size: 9,
-        properties: props,
-    }) ?? [])
-    fake_send(conn, amqp_encode_frame(AMQP_FRAME_BODY, 1, std.bytes.of_str("hello job")) ?? [])
+    summary = fake_send_checked(summary, "basic-consume-ok", conn, amqp_encode_basic_consume_ok(1, "ctag-1") ?? [])
+    // The delivery already arrived (interleaved before qos-ok); the
+    // client reads it from its pending stash, then acks.
     let ack = fake_amqp_method(conn, mut buffer)
     let ack_decoded = match try amqp_decode_basic_ack(
         ack ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
@@ -196,7 +227,7 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
             == AMQP_FRAME_HEARTBEAT)
     let channel_close = fake_amqp_method(conn, mut buffer)
     summary = check(summary, "channel-close", channel_close is .Some(_))
-    fake_send(conn, amqp_encode_channel_close_ok(1) ?? [])
+    summary = fake_send_checked(summary, "channel-close-ok", conn, amqp_encode_channel_close_ok(1) ?? [])
     let connection_close = fake_amqp_method(conn, mut buffer)
     let close_decoded = match try amqp_decode_connection_close(
         connection_close ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
@@ -204,7 +235,7 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         .Err(_) => AmqpClose { reply_code: 0, reply_text: "", class_id: 0, method_id: 0 },
     }
     summary = check(summary, "connection-close", close_decoded.reply_code == 200)
-    fake_send(conn, amqp_encode_connection_close_ok() ?? [])
+    summary = fake_send_checked(summary, "connection-close-ok", conn, amqp_encode_connection_close_ok() ?? [])
     summary
 }
 
@@ -212,6 +243,7 @@ fn amqp_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns } {
     let summary = ""
     let config = amqp_config("127.0.0.1")
     config.port = port
+    config.connect_timeout_ms = 2000
     let client = match amqp_connect(config) {
         .Ok(v) => v,
         .Err(m) => return "FAIL:connect:${m};",
@@ -279,17 +311,20 @@ fn run_amqp_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tas
 
 test "amqp client handshake publish consume against fake broker" {
     provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
-        let summaries = run_amqp_client_test()
+        let summaries = try { with_timeout(std.time.seconds(15)) { run_amqp_client_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-fake-broker;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:publish-chunked")
         assert summaries.contains("ok:delivery-body")
         assert summaries.contains("ok:close;")
+        assert summaries.contains("ok:send-connection-start;")
+        assert summaries.contains("ok:send-connection-close-ok;")
     }
 }
 
 // Broker that refuses the handshake with connection.close, as a wrong
 // virtual host or bad credentials would.
 fn amqp_refusing_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let summary = ""
     let conn = match try std.sys.Net.accept(listener) {
         .Ok(fd) => fd,
         .Err(_) => return "FAIL:accept;",
@@ -297,7 +332,7 @@ fn amqp_refusing_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     defer std.sys.Net.close_quiet(move conn)
     let buffer = Vec.new<u8>()
     let _ = fake_read_exact(conn, mut buffer, 8)
-    fake_send(conn, amqp_encode_connection_start(0, AmqpConnectionStart {
+    summary = fake_send_checked(summary, "connection-start", conn, amqp_encode_connection_start(0, AmqpConnectionStart {
         version_major: 0,
         version_minor: 9,
         server_properties: [],
@@ -305,7 +340,7 @@ fn amqp_refusing_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         locales: "en_US",
     }) ?? [])
     let _ = fake_amqp_method(conn, mut buffer)
-    fake_send(conn, amqp_encode_connection_close(AmqpClose {
+    summary = fake_send_checked(summary, "connection-close", conn, amqp_encode_connection_close(AmqpClose {
         reply_code: 403,
         reply_text: "ACCESS_REFUSED - Login was refused",
         class_id: 10,
@@ -318,7 +353,7 @@ fn amqp_refusing_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         .Ok(_) => true,
         .Err(_) => false,
     }
-    check("", "close-ok-answered", answered)
+    check(summary, "close-ok-answered", answered)
 }
 
 fn run_amqp_refused_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
@@ -337,6 +372,7 @@ fn run_amqp_refused_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Ta
         let broker = fork { amqp_refusing_broker(listener) }
         let config = amqp_config("127.0.0.1")
         config.port = port
+        config.connect_timeout_ms = 2000
         let client_summary = match amqp_connect(config) {
             .Ok(client) => {
                 let _ = client.close()
@@ -352,10 +388,11 @@ fn run_amqp_refused_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Ta
 
 test "amqp client reports broker close during handshake" {
     provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
-        let summaries = run_amqp_refused_test()
+        let summaries = try { with_timeout(std.time.seconds(15)) { run_amqp_refused_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-refused;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:refused-with-code")
         assert summaries.contains("ok:close-ok-answered")
+        assert summaries.contains("ok:send-connection-close;")
     }
 }
 
@@ -366,6 +403,7 @@ fn fake_kafka_frame(fd: std.os.Fd, mut buffer: Vec<u8>) -> Vec<u8> needs { std.s
     if head.len() < 4 { return [] }
     let size = head[0].to_u64() * 16777216 + head[1].to_u64() * 65536
         + head[2].to_u64() * 256 + head[3].to_u64()
+    if size > 1048576 { return [] }
     let payload = fake_read_exact(fd, mut buffer, size)
     w_cat(head, payload)
 }
@@ -398,7 +436,7 @@ fn kafka_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     }
     let topics1 = body1.topics ?? []
     summary = check(summary, "request1-topics", topics1.len() == 1 && topics1[0] == "jobs")
-    fake_send(conn, kafka_encode_metadata_response_v9(0, KafkaMetadataResponse {
+    summary = fake_send_checked(summary, "metadata-response-v9", conn, kafka_encode_metadata_response_v9(0, KafkaMetadataResponse {
         throttle_time_ms: 0,
         brokers: [KafkaBroker { node_id: 1, host: "127.0.0.1", port: 9092, rack: .None }],
         cluster_id: .Some("fake-cluster"),
@@ -437,7 +475,7 @@ fn kafka_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         },
     }
     summary = check(summary, "request2-all-topics", body2.topics is .None)
-    fake_send(conn, kafka_encode_metadata_response_v9(1, KafkaMetadataResponse {
+    summary = fake_send_checked(summary, "metadata-response-v9", conn, kafka_encode_metadata_response_v9(1, KafkaMetadataResponse {
         throttle_time_ms: 0,
         brokers: [KafkaBroker { node_id: 1, host: "127.0.0.1", port: 9092, rack: .None }],
         cluster_id: .Some("fake-cluster"),
@@ -452,6 +490,7 @@ fn kafka_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns } {
     let summary = ""
     let config = kafka_config("127.0.0.1")
     config.port = port
+    config.connect_timeout_ms = 2000
     let client = match kafka_connect(config) {
         .Ok(v) => v,
         .Err(m) => return "FAIL:connect:${m};",
@@ -506,16 +545,18 @@ fn run_kafka_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Ta
 
 test "kafka client metadata against fake broker" {
     provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
-        let summaries = run_kafka_client_test()
+        let summaries = try { with_timeout(std.time.seconds(15)) { run_kafka_client_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-kafka-fake-broker;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:topics")
         assert summaries.contains("ok:request2-correlation")
+        assert summaries.contains("ok:send-metadata-response-v9;")
     }
 }
 
 // Broker that answers with the wrong correlation id: the client must
 // report the desync instead of handing back someone else's response.
 fn kafka_desync_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let summary = ""
     let conn = match try std.sys.Net.accept(listener) {
         .Ok(fd) => fd,
         .Err(_) => return "FAIL:accept;",
@@ -523,7 +564,7 @@ fn kafka_desync_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     defer std.sys.Net.close_quiet(move conn)
     let buffer = Vec.new<u8>()
     let _ = fake_kafka_frame(conn, mut buffer)
-    fake_send(conn, kafka_encode_metadata_response_v9(99, KafkaMetadataResponse {
+    summary = fake_send_checked(summary, "metadata-response-v9", conn, kafka_encode_metadata_response_v9(99, KafkaMetadataResponse {
         throttle_time_ms: 0,
         brokers: [],
         cluster_id: .None,
@@ -531,7 +572,7 @@ fn kafka_desync_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         topics: [],
         cluster_authorized_operations: 0 - 2147483648,
     }) ?? [])
-    "ok:desync-sent;"
+        check(summary, "desync-sent", true)
 }
 
 fn run_kafka_desync_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
@@ -550,6 +591,7 @@ fn run_kafka_desync_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Ta
         let broker = fork { kafka_desync_broker(listener) }
         let config = kafka_config("127.0.0.1")
         config.port = port
+        config.connect_timeout_ms = 2000
         let client_summary = match kafka_connect(config) {
             .Ok(client) => {
                 let result = match client.metadata(.None) {
@@ -569,8 +611,94 @@ fn run_kafka_desync_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Ta
 
 test "kafka client reports correlation id mismatch" {
     provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
-        let summaries = run_kafka_desync_test()
+        let summaries = try { with_timeout(std.time.seconds(15)) { run_kafka_desync_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-kafka-desync;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:mismatch-reported")
+        assert summaries.contains("ok:send-metadata-response-v9;")
+    }
+}
+
+// Broker that sends a 0-byte content-body frame while body bytes
+// remain: the client must error, not loop forever.
+fn amqp_empty_body_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let summary = ""
+    let conn = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept;",
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let buffer = Vec.new<u8>()
+    let _ = fake_read_exact(conn, mut buffer, 8)
+    summary = fake_send_checked(summary, "connection-start", conn, amqp_encode_connection_start(0, AmqpConnectionStart {
+        version_major: 0, version_minor: 9, server_properties: [],
+        mechanisms: "PLAIN", locales: "en_US",
+    }) ?? [])
+    let _ = fake_amqp_method(conn, mut buffer)
+    summary = fake_send_checked(summary, "connection-tune", conn, amqp_encode_connection_tune(AmqpConnectionTune {
+        channel_max: 16, frame_max: 8192, heartbeat_seconds: 30,
+    }) ?? [])
+    let _ = fake_amqp_method(conn, mut buffer)
+    let _ = fake_amqp_method(conn, mut buffer)
+    summary = fake_send_checked(summary, "connection-open-ok", conn, amqp_encode_connection_open_ok() ?? [])
+    let _ = fake_amqp_method(conn, mut buffer)
+    summary = fake_send_checked(summary, "channel-open-ok", conn, amqp_encode_channel_open_ok(1) ?? [])
+    let _ = fake_amqp_method(conn, mut buffer)
+    summary = fake_send_checked(summary, "basic-consume-ok", conn, amqp_encode_basic_consume_ok(1, "ctag-1") ?? [])
+    summary = fake_send_checked(summary, "basic-deliver", conn, amqp_encode_basic_deliver(1, AmqpBasicDeliver {
+        consumer_tag: "ctag-1", delivery_tag: 7, redelivered: false,
+        exchange: "jobs", routing_key: "email",
+    }) ?? [])
+    summary = fake_send_checked(summary, "content-header", conn, amqp_encode_content_header(AmqpContentHeader {
+        channel: 1, class_id: AMQP_CLASS_BASIC, body_size: 9,
+        properties: amqp_empty_properties(),
+    }) ?? [])
+    summary = fake_send_checked(summary, "empty-body", conn,
+        amqp_encode_frame(AMQP_FRAME_BODY, 1, Vec.new<u8>()) ?? [])
+    let _ = fake_amqp_method(conn, mut buffer)
+    summary = fake_send_checked(summary, "connection-close-ok", conn, amqp_encode_connection_close_ok() ?? [])
+    summary
+}
+
+fn run_amqp_empty_body_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let broker = fork { amqp_empty_body_broker(listener) }
+        let config = amqp_config("127.0.0.1")
+        config.port = port
+        config.connect_timeout_ms = 2000
+        let client_summary = match amqp_connect(config) {
+            .Ok(client) => {
+                let s = check("", "open-channel", client.open_channel(1) is .Ok(_))
+                let s2 = check(s, "consume", client.consume(1, "jobs", "", false) is .Ok(_))
+                let s3 = match client.next_delivery() {
+                    .Ok(_) => check(s2, "empty-body-refused", false),
+                    .Err(m) => check(s2, "empty-body-refused", m.contains("empty")),
+                }
+                let s4 = check(s3, "close", client.close() is .Ok(_))
+                s4
+            },
+            .Err(m) => "FAIL:connect:${m};",
+        }
+        let broker_summary = std.tasks.Task.join_ok(move broker)
+        summaries = "client[${client_summary}]broker[${broker_summary}]"
+    }
+    summaries
+}
+
+test "audit amqp empty body frame errors instead of looping" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let summaries = try { with_timeout(std.time.seconds(15)) { run_amqp_empty_body_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-empty-body;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:empty-body-refused")
     }
 }

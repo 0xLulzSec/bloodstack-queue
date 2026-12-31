@@ -384,7 +384,9 @@ fn kafka_i32_array(values: Vec<i64>) -> Vec<u8> fails { std.Malformed } {
 fn WireReader.kafka_i32_array(mut r: WireReader) -> Vec<i64> fails { std.Malformed } {
     let count = r.uvarint()?
     w_check(count >= 1)?
-    w_check((count - 1) * 4 <= r.remaining())?
+    // count is peer-controlled: (count - 1) * 4 overflows u64 for a
+    // huge count and wraps past this check. Divide instead.
+    w_check(count - 1 <= r.remaining() / 4)?
     let out = Vec.new<i64>()
     let i: u64 = 0
     loop {

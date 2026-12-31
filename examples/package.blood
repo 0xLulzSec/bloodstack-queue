@@ -3,7 +3,7 @@ Package {
     name: "bloodstack_queue_example"
     version: "0.4.0"
     entry: "bloodstack_queue.main"
-    caps: [.Fs, .Net, .Stdio]
+    caps: [.Fs, .Stdio]
     deps: [
         Dep { name: "bloodstack_queue", source: .Path { path: ".." }, caps: [] }
     ]

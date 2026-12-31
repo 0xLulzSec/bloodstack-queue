@@ -2157,3 +2157,44 @@ test "r4 fail error controls sanitized unicode kept" {
         assert stored.len() == 9
     }
 }
+
+test "audit lease deadline at end of time does not corrupt wal" {
+    provide { std.sys.MemFs } {
+        let far = 18446744073709551615 - 1000
+        let q = Queue.open_with("q.wal", 100, 86400000)?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        // now + lease timeout saturates past u64::MAX: the written
+        // deadline must be MAX-1 (replayable), never MAX.
+        let leased = q.dequeue(far)?
+        assert leased is .Some(_)
+        let job = leased ?? q.jobs[0].clone()
+        assert job.lease_deadline_ms == 18446744073709551615 - 1
+        // Extend/heartbeat near the end of time likewise.
+        let _ = q.extend_lease(id, job.lease_token, far, 86400000)?
+        // Reopen: replay must accept the records just written (no
+        // quarantine of our own WAL), job still leased/recoverable.
+        let reopened = Queue.open_with("q.wal", 100, 86400000)?
+        assert reopened.pending_count() + reopened.leased_count() == 1
+        assert reopened.jobs[0].lease_deadline_ms < 18446744073709551615
+    }
+}
+
+test "audit fail after clock jump and rollback is not stale" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 100, 10000)?
+        let id = q.enqueue("flaky", "x", 5, 0)?
+        let leased = q.dequeue(1000)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        // Clock jumps past the deadline (another op observes it),
+        // then rolls back before it. The holder's fail, judged at
+        // the presented clock with a valid fencing token, must be
+        // accepted instead of stranding the job in LEASED.
+        let _ = q.enqueue("other", "y", 1, 999999)?
+        let outcome = q.fail(id, token, 2000, "boom")?
+        assert outcome is .Retrying
+        // Retry is scheduled from the high-water mark, not the
+        // rewound past: not due at the presented time.
+        let due = q.dequeue(2000)?
+        assert due is .None || (due ?? q.jobs[0].clone()).id != id
+    }
+}

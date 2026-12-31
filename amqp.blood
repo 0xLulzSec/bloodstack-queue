@@ -518,6 +518,29 @@ pub fn amqp_plain_response(user: str, password: str) -> str {
 }
 
 pub fn amqp_encode_connection_start_ok(s: AmqpConnectionStartOk) -> Vec<u8> fails { std.Malformed } {
+    if s.mechanism == "PLAIN" {
+        // SASL PLAIN response is exactly "\0<user>\0<password>": a
+        // NUL inside the user or password (amqp_plain_response with
+        // a crafted credential) would shift the field boundary and
+        // authenticate as a different identity. Refuse any shape
+        // with other than the two separator NULs, or an empty user.
+        let nuls: u64 = 0
+        let first_nul: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= s.response.len() { break }
+            if s.response.byte(i) == 0 {
+                if nuls == 0 { first_nul = i }
+                nuls = nuls + 1
+            }
+            i = i + 1
+        }
+        w_check(nuls == 2 && first_nul == 0 && s.response.len() >= 3
+            && s.response.byte(1) != 0)?
+        // Second separator must not be the last byte's predecessor
+        // of an empty user: user is response[1..second_nul], checked
+        // non-empty by byte(1) != 0 above.
+    }
     let args = amqp_encode_table(s.client_properties)?
     args = w_cat(args, amqp_shortstr(s.mechanism)?)
     args = w_cat(args, amqp_longstr(s.response)?)
