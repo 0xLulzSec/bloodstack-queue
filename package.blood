@@ -1,4 +1,4 @@
-/// Persistent job queue in pure Blood with lease deadlines and fencing tokens, exponential-backoff retry, dead-lettering, delayed jobs, append-only WAL with stable-storage flush, single-owner and serialized multi-writer locking, explicit corrupt-log quarantine, and AMQP/Kafka wire codecs with blocking clients.
+/// Persistent job queue in pure Blood with lease deadlines and fencing tokens, exponential-backoff retry, dead-lettering, delayed jobs, append-only WAL with stable-storage flush, single-owner and serialized multi-writer locking, explicit corrupt-log quarantine, idempotent enqueue with compaction tombstones, snapshot trailers, and AMQP/Kafka wire codecs with blocking clients.
 Package {
     name: "bloodstack_queue"
     version: "0.4.0"

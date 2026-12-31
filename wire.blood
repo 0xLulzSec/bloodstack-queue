@@ -114,6 +114,12 @@ fn WireReader.uvarint(mut r: WireReader) -> u64 fails { std.Malformed } {
         let b = r.u8()?
         let low = b % 128
         if shift == 63 && low > 1 { fail std.Malformed { at: r.pos } }
+        // Canonical form only: a multi-byte encoding whose most
+        // significant group is zero is overlong (e.g. 80 00 for 0)
+        // and is rejected, so one value has exactly one encoding.
+        if b < 128 && shift > 0 && low == 0 {
+            fail std.Malformed { at: r.pos }
+        }
         value = value + (low << shift)
         if b < 128 { break }
         shift = shift + 7

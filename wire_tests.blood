@@ -262,10 +262,10 @@ test "amqp decoding fails closed" {
         true
     } catch { std.Malformed{..} => false }
     assert !wrong
-    // Unknown field-table type octet (float) is rejected, not skipped.
+    // Unknown field-table type octet ('z') is rejected, not skipped.
     let bad_field = try {
         let args = w_cat(unhex("0000046a6f62730000"),
-            unhex("0000000b0161660000000000000000"))
+            unhex("0000000b01617a0000000000000000"))
         let frame = amqp_encode_method_frame(1, AMQP_CLASS_BASIC, 20, args)?
         amqp_decode_basic_consume(amqp_decode_method(
             amqp_decode_frame(frame, 131072)?.frame)?)?
@@ -519,7 +519,7 @@ test "codec classified distinguishes truncated from corrupt" {
     assert amqp_classified_kind(unhex("08000000000000cf"), 131072) == "corrupt"
     // Declared payload over the cap is corrupt even before its bytes
     // arrive; within the cap but incomplete is truncated.
-    assert amqp_classified_kind(unhex("03000100010000"), 131072) == "corrupt"
+    assert amqp_classified_kind(unhex("03000100020001"), 131072) == "corrupt"
     assert amqp_classified_kind(unhex("0300010000000568656c"), 131072) == "truncated"
     // Heartbeat on a nonzero channel is a shape violation: corrupt.
     assert amqp_classified_kind(unhex("08000100000000ce"), 131072) == "corrupt"
@@ -543,4 +543,85 @@ test "codec classified distinguishes truncated from corrupt" {
     assert kafka_req_classified_kind(req) == "ok"
     // Complete frame whose api key is negative: corrupt.
     assert kafka_req_classified_kind(unhex("0000000bffff000000000001ffff00")) == "corrupt"
+}
+
+test "kafka varint full i64 range and canonical form" {
+    // Zig-zag boundaries: encode must not overflow i64, decode must
+    // round-trip exactly at both ends of the range.
+    assert to_hex(kafka_encode_varint(9223372036854775807))
+        == "feffffffffffffffff01"
+    assert to_hex(kafka_encode_varint(0 - 9223372036854775807 - 1))
+        == "ffffffffffffffffff01"
+    assert kafka_decode_varint(kafka_encode_varint(9223372036854775807))?.value
+        == 9223372036854775807
+    assert kafka_decode_varint(kafka_encode_varint(0 - 9223372036854775807 - 1))?.value
+        == 0 - 9223372036854775807 - 1
+    assert kafka_decode_varint(kafka_encode_varint(4611686018427387904))?.value
+        == 4611686018427387904
+    assert kafka_decode_varint(kafka_encode_varint(0 - 4611686018427387905))?.value
+        == 0 - 4611686018427387905
+    // Overlong (non-canonical) encodings are corrupt: 80 00 is not 0.
+    let overlong = try {
+        kafka_decode_varint(unhex("8000"))?; true
+    } catch { std.Malformed{..} => false }
+    assert !overlong
+    let overlong2 = try {
+        kafka_decode_varint(unhex("8180808080808080808000"))?; true
+    } catch { std.Malformed{..} => false }
+    assert !overlong2
+}
+
+test "amqp field table ecosystem types round trip" {
+    // float/double bit patterns, RabbitMQ unsigned kinds, and a
+    // non-UTF8 longstr header all survive encode->decode byte-exact,
+    // instead of rejecting the whole message.
+    let fields: Vec<AmqpField> = [
+        AmqpField { name: "f", kind: AMQP_FIELD_FLOAT, text: "",
+            number: 0, flag: false, scale: 0,
+            bytes: unhex("3fc00000"), fields: Vec.new<AmqpField>() },
+        AmqpField { name: "d", kind: AMQP_FIELD_DOUBLE, text: "",
+            number: 0, flag: false, scale: 0,
+            bytes: unhex("3ff8000000000000"), fields: Vec.new<AmqpField>() },
+        AmqpField { name: "b", kind: AMQP_FIELD_UINT8, text: "",
+            number: 255, flag: false, scale: 0,
+            bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() },
+        AmqpField { name: "u", kind: AMQP_FIELD_UINT16, text: "",
+            number: 65535, flag: false, scale: 0,
+            bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() },
+        AmqpField { name: "i", kind: AMQP_FIELD_UINT32, text: "",
+            number: 4294967295, flag: false, scale: 0,
+            bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() },
+        AmqpField { name: "raw", kind: AMQP_FIELD_LONGSTR, text: "",
+            number: 0, flag: false, scale: 0,
+            bytes: unhex("fffe00"), fields: Vec.new<AmqpField>() },
+    ]
+    let wire = amqp_encode_table(fields)?
+    let r = WireReader.new(wire)
+    let back = r.amqp_table(0)?
+    r.expect_end()?
+    assert back.len() == 6
+    assert to_hex(back[0].bytes) == "3fc00000"
+    assert to_hex(back[1].bytes) == "3ff8000000000000"
+    assert back[2].number == 255
+    assert back[3].number == 65535
+    assert back[4].number == 4294967295
+    assert to_hex(back[5].bytes) == "fffe00"
+    assert to_hex(amqp_encode_table(back)?) == to_hex(wire)
+    // Out-of-range unsigned and wrong float width are encode errors.
+    let bad_u_fields: Vec<AmqpField> = [AmqpField { name: "b",
+        kind: AMQP_FIELD_UINT8, text: "", number: 256, flag: false,
+        scale: 0, bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() }]
+    let bad_u = try {
+        amqp_encode_table(bad_u_fields)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !bad_u
+    let bad_f_fields: Vec<AmqpField> = [AmqpField { name: "f",
+        kind: AMQP_FIELD_FLOAT, text: "", number: 0, flag: false,
+        scale: 0, bytes: unhex("3fc0"), fields: Vec.new<AmqpField>() }]
+    let bad_f = try {
+        amqp_encode_table(bad_f_fields)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !bad_f
 }

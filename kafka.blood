@@ -61,10 +61,12 @@ pub struct KafkaVarint {
 
 // Zig-zag varint, used inside record batches and some group APIs.
 pub fn kafka_encode_varint(value: i64) -> Vec<u8> {
+    // Zig-zag in unsigned arithmetic: value * 2 in i64 overflows for
+    // the top half of the range (and value + 1 underflows at MIN).
     if value >= 0 {
-        w_uvarint((value * 2).to_u64())
+        w_uvarint(value.to_u64() * 2)
     } else {
-        w_uvarint((0 - (value + 1) * 2 + 1).to_u64())
+        w_uvarint((0 - (value + 1)).to_u64() * 2 + 1)
     }
 }
 

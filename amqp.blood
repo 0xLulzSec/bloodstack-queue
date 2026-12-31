@@ -45,6 +45,21 @@ pub const AMQP_FIELD_TABLE: u64 = 70
 pub const AMQP_FIELD_ARRAY: u64 = 65
 pub const AMQP_FIELD_BYTES: u64 = 120
 pub const AMQP_FIELD_VOID: u64 = 86
+// RabbitMQ ecosystem extensions. FLOAT/DOUBLE carry their IEEE-754
+// bit pattern in `bytes` (4/8 bytes, big-endian as on the wire) so a
+// header written by another producer round-trips byte-identically
+// instead of rejecting the whole message; Blood has no float type
+// to expose them as. UINT8/16/32 carry the value in `number`.
+pub const AMQP_FIELD_FLOAT: u64 = 102
+pub const AMQP_FIELD_DOUBLE: u64 = 100
+pub const AMQP_FIELD_UINT8: u64 = 66
+pub const AMQP_FIELD_UINT16: u64 = 117
+pub const AMQP_FIELD_UINT32: u64 = 105
+// Per-container entry cap for field tables/arrays: depth is capped
+// at 16, and one container may hold at most this many entries, so a
+// frame of 1-byte VOID array items cannot amplify into unbounded
+// structure memory.
+pub const AMQP_MAX_TABLE_ENTRIES: u64 = 10000
 
 pub struct AmqpFrame {
     pub frame_type: u64
@@ -67,10 +82,12 @@ pub struct AmqpMethod {
 }
 
 // One field-table entry. Which member carries the value depends on
-// kind: text for LONGSTR, number for the integer kinds / TIMESTAMP
-// (seconds since the epoch) / DECIMAL (with scale), flag for BOOL,
-// bytes for BYTES, fields for TABLE (named entries) and ARRAY
-// (entries with an empty name). VOID carries nothing.
+// kind: text for LONGSTR (or bytes when the longstr is not valid
+// UTF-8, as RabbitMQ producers may write binary headers), number
+// for the integer kinds / TIMESTAMP (seconds since the epoch) /
+// DECIMAL (with scale), flag for BOOL, bytes for BYTES and for
+// FLOAT/DOUBLE bit patterns, fields for TABLE (named entries) and
+// ARRAY (entries with an empty name). VOID carries nothing.
 pub struct AmqpField {
     pub name: str
     pub kind: u64
@@ -247,7 +264,30 @@ fn amqp_bits(values: Vec<bool>) -> Vec<u8> fails { std.Malformed } {
 
 fn amqp_encode_field_value(f: AmqpField, depth: u64) -> Vec<u8> fails { std.Malformed } {
     w_check(depth <= 16)?
-    if f.kind == AMQP_FIELD_LONGSTR { return amqp_longstr(f.text)? }
+    if f.kind == AMQP_FIELD_LONGSTR {
+        if !f.bytes.is_empty() { return amqp_longbytes(f.bytes)? }
+        return amqp_longstr(f.text)?
+    }
+    if f.kind == AMQP_FIELD_FLOAT {
+        w_check(f.bytes.len() == 4)?
+        return f.bytes.clone()
+    }
+    if f.kind == AMQP_FIELD_DOUBLE {
+        w_check(f.bytes.len() == 8)?
+        return f.bytes.clone()
+    }
+    if f.kind == AMQP_FIELD_UINT8 {
+        w_check(f.number >= 0 && f.number <= 255)?
+        return w_u8(f.number.to_u64())?
+    }
+    if f.kind == AMQP_FIELD_UINT16 {
+        w_check(f.number >= 0 && f.number <= 65535)?
+        return w_u16(f.number.to_u64())?
+    }
+    if f.kind == AMQP_FIELD_UINT32 {
+        w_check(f.number >= 0 && f.number <= 4294967295)?
+        return w_u32(f.number.to_u64())?
+    }
     if f.kind == AMQP_FIELD_INT8 {
         w_check(f.number >= 0 - 128 && f.number <= 127)?
         if f.number < 0 { return w_u8((f.number + 256).to_u64())? }
@@ -274,6 +314,7 @@ fn amqp_encode_field_value(f: AmqpField, depth: u64) -> Vec<u8> fails { std.Malf
     }
     if f.kind == AMQP_FIELD_TABLE { return amqp_encode_table_depth(f.fields, depth + 1)? }
     if f.kind == AMQP_FIELD_ARRAY {
+        w_check(f.fields.len() <= AMQP_MAX_TABLE_ENTRIES)?
         let body = Vec.new<u8>()
         for item in f.fields {
             body = w_cat(body, w_u8(item.kind)?)
@@ -287,7 +328,7 @@ fn amqp_encode_field_value(f: AmqpField, depth: u64) -> Vec<u8> fails { std.Malf
 }
 
 fn amqp_encode_table_depth(fields: Vec<AmqpField>, depth: u64) -> Vec<u8> fails { std.Malformed } {
-    w_check(depth <= 16)?
+    w_check(depth <= 16 && fields.len() <= AMQP_MAX_TABLE_ENTRIES)?
     let body = Vec.new<u8>()
     for f in fields {
         body = w_cat(body, amqp_shortstr(f.name)?)
@@ -305,7 +346,20 @@ fn WireReader.amqp_field_value(mut r: WireReader, kind: u64, depth: u64) -> Amqp
     w_check(depth <= 16)?
     let f = AmqpField { name: "", kind: kind, text: "", number: 0, flag: false,
         scale: 0, bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() }
-    if kind == AMQP_FIELD_LONGSTR { f.text = r.amqp_longstr()?; return f }
+    if kind == AMQP_FIELD_LONGSTR {
+        let n = r.u32()?
+        let raw = r.bytes(n)?
+        match try std.text.from_utf8_slice(raw.view_of()) {
+            .Ok(text) => { f.text = text },
+            .Err(_) => { f.bytes = raw },
+        }
+        return f
+    }
+    if kind == AMQP_FIELD_FLOAT { f.bytes = r.bytes(4)?; return f }
+    if kind == AMQP_FIELD_DOUBLE { f.bytes = r.bytes(8)?; return f }
+    if kind == AMQP_FIELD_UINT8 { f.number = r.u8()?.to_i64(); return f }
+    if kind == AMQP_FIELD_UINT16 { f.number = r.u16()?.to_i64(); return f }
+    if kind == AMQP_FIELD_UINT32 { f.number = r.u32()?.to_i64(); return f }
     if kind == AMQP_FIELD_INT8 {
         let v = r.u8()?
         f.number = if v >= 128 { v.to_i64() - 256 } else { v.to_i64() }
@@ -347,6 +401,7 @@ fn WireReader.amqp_field_value(mut r: WireReader, kind: u64, depth: u64) -> Amqp
         loop {
             if r.pos == end { break }
             w_check(r.pos < end)?
+            w_check(f.fields.len() < AMQP_MAX_TABLE_ENTRIES)?
             let item_kind = r.u8()?
             let item = r.amqp_field_value(item_kind, depth + 1)?
             f.fields.push(item)
@@ -359,8 +414,8 @@ fn WireReader.amqp_field_value(mut r: WireReader, kind: u64, depth: u64) -> Amqp
         return f
     }
     if kind == AMQP_FIELD_VOID { return f }
-    // Float/double and any other type octet are rejected, not skipped:
-    // an unknown value has no known length to skip over safely.
+    // Any other type octet is rejected, not skipped: an unknown
+    // value has no known length to skip over safely.
     fail std.Malformed { at: r.pos }
 }
 
@@ -373,6 +428,7 @@ fn WireReader.amqp_table(mut r: WireReader, depth: u64) -> Vec<AmqpField> fails 
     loop {
         if r.pos == end { break }
         w_check(r.pos < end)?
+        w_check(out.len() < AMQP_MAX_TABLE_ENTRIES)?
         let name = r.amqp_shortstr()?
         let kind = r.u8()?
         let f = r.amqp_field_value(kind, depth)?

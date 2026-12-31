@@ -3,6 +3,130 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- Differential-review round 4 (crafted/legacy WAL closure, control
+  bytes, identifier hygiene): replay now normalizes what live
+  writers cap, so a legacy or crafted record can no longer make
+  compaction write a snapshot its own replay rejects — a fail/dead/
+  snapshot `last_error` over `MAX_JOB_ERROR_BYTES` is truncated on
+  replay (empty fail/dead errors become the stored marker), a
+  `run_at_ms` of `u64::MAX` in an enqueue/fail/recovery/requeue/
+  snapshot record clamps one tick earlier, and a pre-0.4 tokenless
+  lease's no-deadline sentinel is `u64::MAX - 1`, so compacting a
+  shared queue holding a legacy lease reopens clean instead of
+  failing as corruption. Every C0 control byte and DEL is now
+  percent-escaped in WAL fields (canonical uppercase codes only on
+  replay; raw controls in older WALs still replay), so payloads,
+  kinds, keys and errors cannot inject a record or spoof a terminal
+  inspecting the WAL/quarantine, and stored fail errors have
+  terminal controls sanitized. New job kinds and idempotency keys
+  reject combining marks (decomposed/NFD spellings), zero-width and
+  bidirectional controls, and terminal control bytes — keys are
+  compared byte-exactly, so a look-alike key fails loudly instead
+  of silently duplicating a job; legacy keys still replay and
+  deduplicate retries. Breaking: enqueueing a kind/key with those
+  characters now fails with `std.Malformed`, and WAL records
+  carrying control bytes are not readable by pre-round-4 readers
+  (they fail closed on the new escape codes); records without
+  control bytes are byte-identical.
+
+### Fixed
+
+- Differential-review round 3 (format monotonicity, hash chain,
+  lease/poison caps, starvation, clock, idempotency window):
+  replay now rejects any record from an older format generation
+  than the log has reached — a pre-0.4 tokenless ack/fail/lease
+  (legacy checksum or modern CRC) appended after a modern lease is
+  corruption, never a fencing bypass, and current-generation
+  shapes never carry the legacy checksum. Every new record is
+  hash-chained (its `#c` checksum covers the previous record's
+  checksum and its body under a fixed magic domain string), so
+  deleting, reordering, editing or splicing records — including a
+  dropped lease-extension the sequential checks alone would miss —
+  fails replay; pre-chain logs migrate by chaining onto their last
+  checksum with no rewrite, and a plain-CRC record after chained
+  records is corruption. `max_attempts` is capped at
+  `MAX_JOB_ATTEMPTS` (1000) on enqueue and replay; lease durations
+  are capped at `MAX_LEASE_TIMEOUT_MS` (24h) in options,
+  `dequeue_with_lease` and `extend_lease`, and replay rejects
+  `u64::MAX` lease deadlines and over-cap deadline jumps, so a
+  poison job or a dead holder cannot wedge the queue. Due jobs are
+  leased longest-due first, then non-retries before retries, then
+  lowest id, so a zero-backoff retry cannot starve a waiting job
+  and new jobs cannot starve a retry. `fail` schedules its retry
+  from the latest time the instance has seen, so a backward clock
+  jump cannot make a retry instantly due; `enqueue_at` at
+  `u64::MAX` is rejected. A dead-lettered job's idempotency key
+  can be forgotten without purging the dead letter first, and
+  forgetting clears the key from the old job so reuse plus a later
+  requeue cannot put two live jobs under one key into compaction.
+  Breaking: WALs written by this version are not readable by
+  pre-chain readers (they fail closed on the first chained
+  record); dequeue order changes from oldest-id-first to
+  longest-due-first; `max_attempts` over 1000 and lease durations
+  over 24h are now rejected.
+
+- Differential-review hardening of the WAL/lease/compaction paths:
+  a compaction snapshot torn mid-record or in its trailer, or with
+  a corrupt record inside it, is corruption quarantining the whole
+  snapshot from its header (one `repair_quarantine` then opens),
+  never a torn tail opening as a silently smaller queue or a
+  partial snapshot that fails the next open again. Sole-owner lease
+  recovery at open is persisted as `V` records under the open lock,
+  so other writers see recovered jobs ready and a refresh after
+  another writer's append cannot resurrect a recovered lease.
+  Replay now rejects counter headers after the first record,
+  snapshot/tombstone records outside a declared snapshot or legacy
+  snapshot prefix, snapshot ids/tokens at or past the header
+  counters, id/token gaps, and leading-zero numbers.
+
+### Added
+
+- CRC-32C record checksums (`#c<value>`; legacy-checksum records
+  still replay) and a snapshot-trailer CRC over every `S`/`K`
+  record body, so an edited or reordered snapshot is corruption.
+- Poisoned instances: a WAL write/sync failure (or the WAL
+  vanishing under a live instance) poisons it (`q.is_poisoned()`);
+  further operations fail until reopen instead of appending past an
+  unreconciled tail.
+- AMQP field tables accept float/double bit patterns, RabbitMQ
+  unsigned 8/16/32-bit integers, and non-UTF-8 longstr values, with
+  a per-container entry cap (`AMQP_MAX_TABLE_ENTRIES`).
+
+- Idempotent enqueue: `enqueue_idempotent` / `enqueue_at_idempotent`
+  with a persisted key (max 512 bytes). Same key + same
+  kind/payload/max_attempts returns the original id and writes no
+  record, across writers, reopen, completion and compaction (done
+  jobs' keys are kept as `K` tombstone records);
+  `forget_idempotency_key` drops a tombstone, `idempotent_job_id`
+  inspects one. Key reuse for a different job is `std.Malformed`,
+  and a duplicate-key record in the WAL is corruption.
+- `purge_dead` / `purge_all_dead` (`P` record), `recovery_report()`
+  (`RecoveryReport`/`TailStatus`), WAL size cap
+  (`max_wal_bytes` option, default 1 GiB), and classified frame
+  decoders (`amqp_decode_frame_classified`,
+  `kafka_decode_*_frame_classified`) distinguishing truncated
+  (buffer more) from corrupt (abandon stream) via `DecodeError`.
+- Compaction snapshots declare their record count and close with a
+  `T` trailer: a truncated snapshot fails replay as corruption
+  instead of opening as a smaller queue.
+
+### Changed
+
+- Replay rejects lease/fail records past the attempt budget and
+  ids/tokens at `u64::MAX`; Kafka zig-zag varints cover the full
+  i64 range and overlong varint encodings are rejected.
+- `work()` processes each job at most once per call, even with zero
+  backoff. `requeue_dead` preserves `last_error`. Fail/nack errors
+  are stored capped at `MAX_JOB_ERROR_BYTES` with a truncation
+  marker; empty becomes `(no error message)`. Opening with
+  `base_backoff_ms > max_backoff_ms` is rejected as a config error.
+  `QueueOptions` gains `max_wal_bytes`; construct it via
+  `queue_options()`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

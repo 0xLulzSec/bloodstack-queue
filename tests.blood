@@ -1,5 +1,11 @@
 namespace bloodstack_queue
 
+// A record as a pre-CRC writer wrote it: legacy djb2 checksum tag.
+fn legacy_record(fields: Vec<str>) -> str {
+    let body = std.text.join(fields, "\t")
+    "${body}\t#${legacy_checksum(body)}\n"
+}
+
 test "enqueue dequeue fifo with payload" {
     provide { std.sys.MemFs } {
         let q = Queue.open("q.wal")?
@@ -732,8 +738,9 @@ test "compaction preserves lease token deadline and counters" {
 
 test "legacy wal records without tokens still replay" {
     provide { std.sys.MemFs } {
-        // Pre-0.4 record shapes: lease and ack carried no token.
-        let log = "${record(["E", "1", "email", "a@example.com", "3", "0"])}${record(["L", "1"])}${record(["E", "2", "email", "b@example.com", "3", "0"])}"
+        // Pre-0.4 record shapes with the legacy checksum: lease
+        // and ack carried no token.
+        let log = "${legacy_record(["E", "1", "email", "a@example.com", "3", "0"])}${legacy_record(["L", "1"])}${legacy_record(["E", "2", "email", "b@example.com", "3", "0"])}"
         std.sys.write_text("q.wal", log)?
         let q = Queue.open("q.wal")?
         assert q.pending_count() == 2
@@ -743,7 +750,7 @@ test "legacy wal records without tokens still replay" {
         assert (job ?? q.jobs[0].clone()).id == 1
         assert (job ?? q.jobs[0].clone()).lease_token != 0
         assert q.ack(1, (job ?? q.jobs[0].clone()).lease_token, 0)?
-        let acked = "${record(["E", "1", "email", "a@example.com", "3", "0"])}${record(["L", "1"])}${record(["A", "1"])}"
+        let acked = "${legacy_record(["E", "1", "email", "a@example.com", "3", "0"])}${legacy_record(["L", "1"])}${legacy_record(["A", "1"])}"
         std.sys.write_text("done.wal", acked)?
         let done = Queue.open("done.wal")?
         assert done.pending_count() == 0
@@ -1046,5 +1053,1107 @@ test "compaction by stale writer preserves leases keys and other jobs" {
         assert final.pending_count() == 1
         let job = final.dequeue(500)?
         assert (job ?? final.jobs[0].clone()).id == later
+    }
+}
+
+test "truncated compaction snapshot is corruption not a smaller queue" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let _ = q.enqueue("email", "b@example.com", 3, 0)?
+        q.compact()?
+        let snapshot = std.sys.Fs.read_text("q.wal")?
+        let lines = snapshot.split("\n")
+        // Snapshot is N + S + S + T. Dropping the trailer, or one S
+        // record, must fail open instead of silently losing a job.
+        let no_trailer = "${lines[0]}\n${lines[1]}\n${lines[2]}\n"
+        std.sys.write_text("q.wal", no_trailer)?
+        let refused = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        let missing_job = "${lines[0]}\n${lines[1]}\n${lines[3]}\n"
+        std.sys.write_text("q.wal", missing_job)?
+        let refused_missing = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_missing
+        // The intact snapshot still opens with both jobs.
+        std.sys.write_text("q.wal", snapshot)?
+        let reopened = Queue.open("q.wal")?
+        assert reopened.pending_count() == 2
+        assert reopened.recovery_report().tail is .Clean
+        assert reopened.recovery_report().records_applied == 4
+    }
+}
+
+test "purge dead removes permanently and rejects other states" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 10, 100)?
+        let a = q.enqueue("bad", "a", 1, 0)?
+        let b = q.enqueue("bad", "b", 1, 0)?
+        let c = q.enqueue("email", "c@example.com", 3, 0)?
+        // Ready jobs cannot be purged.
+        assert !q.purge_dead(c)?
+        assert !q.purge_dead(9999)?
+        let first = q.dequeue(0)?
+        assert q.fail(a, (first ?? q.jobs[0].clone()).lease_token, 0, "boom")? is .DeadLettered
+        let second = q.dequeue(0)?
+        assert q.fail(b, (second ?? q.jobs[0].clone()).lease_token, 0, "boom")? is .DeadLettered
+        assert q.dead_letters().len() == 2
+        assert q.purge_dead(a)?
+        assert !q.purge_dead(a)?
+        assert q.dead_letters().len() == 1
+        // Purged stays purged across reopen and compaction; the
+        // remaining dead job purges in bulk.
+        let reopened = Queue.open_with("q.wal", 10, 100)?
+        assert reopened.dead_letters().len() == 1
+        assert reopened.purge_all_dead()? == 1
+        assert reopened.purge_all_dead()? == 0
+        reopened.compact()?
+        let final = Queue.open_with("q.wal", 10, 100)?
+        assert final.dead_letters().len() == 0
+        assert final.pending_count() == 1
+        // A purge record for a live job in the WAL is corruption.
+        let log = std.sys.Fs.read_text("q.wal")?
+        let illegal = record(["P", "${c}"])
+        std.sys.write_text("q.wal", "${log}${illegal}")?
+        let refused = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        assert Queue.repair_quarantine("q.wal")? == illegal.len()
+    }
+}
+
+test "work processes each job once per call even with zero backoff" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 0, 0)?
+        let _ = q.enqueue("flaky", "x", 5, 0)?
+        let _ = q.enqueue("flaky", "y", 5, 0)?
+        // Zero backoff makes retries due immediately, but one call
+        // still delivers each job only once.
+        let stats = q.work(0, 10, { _job => "transient" })?
+        assert stats.processed == 2
+        assert stats.failed == 2
+        assert stats.dead_lettered == 0
+        assert q.pending_count() == 2
+        let again = q.work(0, 10, { _job => "" })?
+        assert again.succeeded == 2
+    }
+}
+
+test "requeue preserves last error and fail error is capped" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 10, 100)?
+        let id = q.enqueue("bad", "x", 1, 0)?
+        let leased = q.dequeue(0)?
+        assert q.fail(id, (leased ?? q.jobs[0].clone()).lease_token, 0, "root cause")? is .DeadLettered
+        assert q.requeue_dead(id, 0)?
+        let revived = q.dequeue(0)?
+        assert (revived ?? q.jobs[0].clone()).last_error == "root cause"
+        // Empty error becomes an explicit marker; a huge error is
+        // truncated with a marker instead of rejecting the fail.
+        assert q.fail(id, (revived ?? q.jobs[0].clone()).lease_token, 0, "")? is .DeadLettered
+        assert q.dead_letters()[0].last_error == "(no error message)"
+        let big = "e"
+        loop {
+            if big.len() > MAX_JOB_ERROR_BYTES * 2 { break }
+            big = "${big}${big}"
+        }
+        let id2 = q.enqueue("bad", "y", 1, 0)?
+        let leased2 = q.dequeue(0)?
+        assert q.fail(id2, (leased2 ?? q.jobs[0].clone()).lease_token, 0, big)? is .DeadLettered
+        let stored = q.dead_letters()[1].last_error
+        assert stored.len() <= MAX_JOB_ERROR_BYTES
+        assert stored.ends_with("...[truncated]")
+        let reopened = Queue.open_with("q.wal", 10, 100)?
+        assert reopened.dead_letters().len() == 2
+    }
+}
+
+test "recovery report describes torn tail and lease recovery" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let _ = q.enqueue("email", "b@example.com", 3, 0)?
+        let _ = q.dequeue(0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        std.sys.write_text("q.wal", "${log}E\t3\temail\ttorn")?
+        let recovered = Queue.open("q.wal")?
+        let report = recovered.recovery_report()
+        assert report.tail is .TornTail
+        assert report.bytes_quarantined > 0
+        assert report.first_bad_offset == log.len()
+        assert report.bytes_valid == log.len()
+        assert report.records_applied == 3
+        assert report.leases_recovered == 1
+        // A clean reopen reports Clean with nothing quarantined.
+        let clean = Queue.open("q.wal")?
+        assert clean.recovery_report().tail is .Clean
+        assert clean.recovery_report().bytes_quarantined == 0
+    }
+}
+
+test "wal size cap and config validation fail fast" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.max_wal_bytes = 200
+        let q = Queue.open_with_options("q.wal", options)?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        // Appends that would grow the WAL past the cap are refused
+        // before writing; the queue stays usable after compaction.
+        let refused = try {
+            let i: u64 = 0
+            loop {
+                if i >= 20 { break }
+                let _ = q.enqueue("email", "user-${i}@example.com", 3, 0)?
+                i = i + 1
+            }
+            true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !refused
+        assert std.sys.Fs.read_text("q.wal")?.len() <= 200
+        q.compact()?
+        let reopened = Queue.open("q.wal")?
+        let _ = reopened.enqueue("email", "b@example.com", 3, 0)?
+        // Opening an existing WAL over a smaller cap fails fast.
+        let tiny = queue_options()
+        tiny.max_wal_bytes = 10
+        let refused_open = try {
+            let _ = Queue.open_with_options("q.wal", tiny)?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !refused_open
+        // base_backoff above max_backoff is a config error at open.
+        let bad_config = try {
+            let _ = Queue.open_with("other.wal", 1000, 100)?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !bad_config
+    }
+}
+
+test "crc32c vector legacy checksum and snapshot trailer crc" {
+    // CRC-32C check vector, plus empty input.
+    assert crc32c("123456789") == 3808858755
+    assert crc32c("") == 0
+    provide { std.sys.MemFs } {
+        // A WAL written with the legacy djb2 record checksum still
+        // replays; new records carry the CRC tag.
+        let body = "E\t1\temail\tlegacy@example.com\t3\t0"
+        std.sys.write_text("q.wal", "${body}\t#${legacy_checksum(body)}\n")?
+        let q = Queue.open("q.wal")?
+        assert q.pending_count() == 1
+        let _ = q.enqueue("email", "new@example.com", 3, 0)?
+        assert std.sys.Fs.read_text("q.wal")?.contains("#c")
+        // Snapshot trailer CRC: a hand-built snapshot whose trailer
+        // CRC does not cover its S record is corruption, even though
+        // every per-record CRC is valid.
+        let s_body = "S\t1\temail\ta@example.com\t0\t3\t0\t\t0\t0\t0\t"
+        let snap = record(["N", "2", "1", "1"])
+        snap.push(record(["S", "1", "email", "a@example.com", "0", "3",
+            "0", "", "0", "0", "0", ""]))
+        let good = "${snap}${record(["T", "1", "0", "2", "1", "${crc32c("${s_body}\n")}"])}"
+        std.sys.write_text("snap.wal", good)?
+        assert Queue.open("snap.wal")?.pending_count() == 1
+        let bad = "${snap}${record(["T", "1", "0", "2", "1", "1"])}"
+        std.sys.write_text("snap.wal", bad)?
+        let refused = try {
+            let _ = Queue.open("snap.wal")?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !refused
+    }
+}
+
+test "io failure poisons instance until reopen" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let saved = std.sys.Fs.read_text("q.wal")?
+        // The WAL vanishes under a live instance: the next operation
+        // fails with IoError and poisons the instance, because its
+        // in-memory log no longer provably matches the file.
+        std.sys.Fs.remove("q.wal")?
+        let failed = try {
+            let _ = q.enqueue("email", "b@example.com", 3, 0)?; true
+        } catch { std.sys.IoError{..} => false, _ => ? }
+        assert !failed
+        assert q.is_poisoned()
+        // Even with the file restored, this instance stays poisoned:
+        // appending past an unreconciled tail is never attempted.
+        std.sys.write_text("q.wal", saved)?
+        let still = try {
+            let _ = q.enqueue("email", "b@example.com", 3, 0)?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !still
+        assert q.pending_count() == 1
+        // Reopening reconciles and operations resume.
+        let reopened = Queue.open("q.wal")?
+        assert !reopened.is_poisoned()
+        let _ = reopened.enqueue("email", "b@example.com", 3, 0)?
+        assert reopened.pending_count() == 2
+    }
+}
+
+test "replay rejects lease and fail past attempt budget" {
+    provide { std.sys.MemFs } {
+        // max_attempts 1: E, L (attempt 1), F is illegal because the
+        // budget is exhausted -- that delivery must dead-letter.
+        let log = record(["E", "1", "email", "a@example.com", "1", "0"])
+        log.push(record(["L", "1", "1", "30000"]))
+        log.push(record(["F", "1", "1", "1000", "boom"]))
+        std.sys.write_text("q.wal", log)?
+        let refused = try {
+            let _ = Queue.open("q.wal")?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !refused
+        // Likewise a second lease after recovery-void at max attempts.
+        let log2 = record(["E", "1", "email", "a@example.com", "1", "0"])
+        log2.push(record(["L", "1", "1", "30000"]))
+        log2.push(record(["V", "1", "1", "30000"]))
+        log2.push(record(["L", "1", "2", "60000"]))
+        std.sys.write_text("q.wal", log2)?
+        let refused2 = try {
+            let _ = Queue.open("q.wal")?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !refused2
+        // An enqueue id at u64 MAX would overflow next_id: corrupt.
+        let log3 = record(["E", "18446744073709551615", "email",
+            "a@example.com", "1", "0"])
+        std.sys.write_text("q.wal", log3)?
+        let refused3 = try {
+            let _ = Queue.open("q.wal")?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !refused3
+    }
+}
+
+test "double compaction with only idempotency tombstone" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let id = q.enqueue_idempotent("email", "a@example.com", 3, 0, "key-1")?
+        let leased = q.dequeue(0)?
+        assert q.ack(id, (leased ?? q.jobs[0].clone()).lease_token, 0)?
+        q.compact()?
+        // No live jobs remain, only the tombstone: compacting again
+        // must keep deduplicating the key, not lose or crash on it.
+        q.compact()?
+        let reopened = Queue.open("q.wal")?
+        assert reopened.pending_count() == 0
+        assert reopened.enqueue_idempotent("email", "a@example.com", 3, 0, "key-1")? == id
+        assert reopened.pending_count() == 0
+    }
+}
+
+test "torn or corrupt compaction snapshot quarantines whole snapshot and repairs once" {
+    provide { std.sys.MemFs } {
+        // Hand-built valid snapshot: N + S + S + T.
+        let s1 = record(["S", "1", "email", "a@example.com", "0", "3",
+            "0", "", "0", "0", "0", ""])
+        let s2 = record(["S", "2", "email", "b@example.com", "0", "3",
+            "0", "", "0", "0", "0", ""])
+        let body = "S\t1\temail\ta@example.com\t0\t3\t0\t\t0\t0\t0\t\nS\t2\temail\tb@example.com\t0\t3\t0\t\t0\t0\t0\t\n"
+        let head = record(["N", "3", "1", "2"])
+        let trailer = record(["T", "2", "0", "3", "1", "${crc32c(body)}"])
+        std.sys.write_text("snap.wal", "${head}${s1}${s2}${trailer}")?
+        assert Queue.open("snap.wal")?.pending_count() == 2
+        // Torn mid-S (no newline): a truncated snapshot is corruption,
+        // never a torn tail that opens as a silently smaller queue.
+        let torn_s = "${head}${s1}${s2[0..10]}"
+        std.sys.write_text("snap.wal", torn_s)?
+        let refused_torn = try {
+            let _ = Queue.open("snap.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_torn
+        assert std.sys.Fs.read_text("snap.wal")? == torn_s
+        assert std.sys.Fs.read_text("snap.wal.quarantine")? == torn_s
+        // One repair truncates the whole snapshot; the WAL then opens.
+        assert Queue.repair_quarantine("snap.wal")? == torn_s.len()
+        assert Queue.open("snap.wal")?.pending_count() == 0
+        // Torn trailer: all S records present but no closing T.
+        let torn_t = "${head}${s1}${s2}${trailer[0..6]}"
+        std.sys.write_text("snap.wal", torn_t)?
+        let refused_trailer = try {
+            let _ = Queue.open("snap.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_trailer
+        assert Queue.repair_quarantine("snap.wal")? == torn_t.len()
+        assert Queue.open("snap.wal")?.pending_count() == 0
+        // Corrupt S inside the snapshot (bad CRC): one repair is
+        // enough; it must not leave a partial snapshot that fails
+        // the next open again.
+        let bad_s2 = "S\t2\temail\tb@example.com\t0\t3\t0\t\t0\t0\t0\t\t#c1\n"
+        let corrupt = "${head}${s1}${bad_s2}${trailer}"
+        std.sys.write_text("snap.wal", corrupt)?
+        let refused_corrupt = try {
+            let _ = Queue.open("snap.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_corrupt
+        assert std.sys.Fs.read_text("snap.wal.quarantine")? == corrupt
+        assert Queue.repair_quarantine("snap.wal")? == corrupt.len()
+        assert Queue.open("snap.wal")?.pending_count() == 0
+    }
+}
+
+test "sole owner lease recovery is persisted and survives other writer append" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let id = a.enqueue("email", "a@example.com", 3, 0)?
+        let leased = a.dequeue(0)?
+        let old_token = (leased ?? a.jobs[0].clone()).lease_token
+        // Sole-owner restart recovers the unacked lease.
+        let recovered = Queue.open("q.wal")?
+        assert recovered.leased_count() == 0
+        assert recovered.recovery_report().leases_recovered == 1
+        // Recovery is durable and visible: a shared writer opened
+        // afterwards sees the job ready, not leased to the old token.
+        let b = Queue.open_shared("q.wal")?
+        assert b.leased_count() == 0
+        let other = b.enqueue("email", "b@example.com", 3, 0)?
+        // The other writer's append must not resurrect the recovered
+        // lease on refresh: the recovered job is redelivered first,
+        // under a fresh token, and the old token stays fenced out.
+        let again = recovered.dequeue(0)?
+        assert (again ?? recovered.jobs[0].clone()).id == id
+        assert (again ?? recovered.jobs[0].clone()).attempts == 2
+        assert (again ?? recovered.jobs[0].clone()).lease_token != old_token
+        assert !b.ack(id, old_token, 0)?
+        assert recovered.ack(id,
+            (again ?? recovered.jobs[0].clone()).lease_token, 0)?
+        let next = recovered.dequeue(0)?
+        assert (next ?? recovered.jobs[0].clone()).id == other
+    }
+}
+
+test "snapshot and counter records outside snapshot prefix are corruption" {
+    provide { std.sys.MemFs } {
+        // Legacy compaction prefix still replays: N + S (9 fields,
+        // leased, fresh token assigned) and N + S (11 fields).
+        let legacy = legacy_record(["N", "2"])
+        legacy.push(legacy_record(["S", "1", "email", "a@example.com", "1",
+            "3", "0", "", "1"]))
+        std.sys.write_text("legacy.wal", legacy)?
+        let legacy_q = Queue.open("legacy.wal")?
+        assert legacy_q.pending_count() == 1
+        assert legacy_q.dequeue(0)? is .Some(_)
+        let legacy11 = legacy_record(["N", "2", "2"])
+        legacy11.push(legacy_record(["S", "1", "email", "a@example.com", "1",
+            "3", "0", "", "1", "1", "30000"]))
+        std.sys.write_text("legacy11.wal", legacy11)?
+        let legacy11_q = Queue.open_shared("legacy11.wal")?
+        assert legacy11_q.leased_count() == 1
+        assert legacy11_q.ack(1, 1, 0)?
+        // An S record injected after operational records is not a
+        // snapshot: it must not forge a leased job or reuse a token.
+        let injected_s = record(["E", "1", "email", "a@example.com",
+            "3", "0"])
+        injected_s.push(record(["S", "2", "email", "evil@example.com",
+            "1", "3", "0", "", "1", "1", "30000"]))
+        std.sys.write_text("q.wal", injected_s)?
+        let refused_s = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_s
+        // A K tombstone outside a declared snapshot must not hijack
+        // an idempotency key for a done job.
+        let injected_k = record(["E", "1", "email", "a@example.com",
+            "3", "0"])
+        injected_k.push(record(["L", "1", "1", "30000"]))
+        injected_k.push(record(["A", "1", "1"]))
+        injected_k.push(record(["K", "1", "order-1", "email",
+            "evil@example.com", "3"]))
+        std.sys.write_text("q.wal", injected_k)?
+        let refused_k = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_k
+        // A counter record mid-log must not skip ids or tokens.
+        let injected_n = record(["E", "1", "email", "a@example.com",
+            "3", "0"])
+        injected_n.push(record(["N", "100", "100"]))
+        std.sys.write_text("q.wal", injected_n)?
+        let refused_n = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_n
+        assert Queue.repair_quarantine("q.wal")? > 0
+        let repaired = Queue.open("q.wal")?
+        assert repaired.enqueue("email", "b@example.com", 3, 0)? == 2
+    }
+}
+
+test "replay rejects id and token gaps" {
+    provide { std.sys.MemFs } {
+        // Head-truncated or forged logs: ids and fencing tokens are
+        // issued sequentially, so a gap means records are missing.
+        std.sys.write_text("q.wal", record(["E", "2", "email",
+            "a@example.com", "3", "0"]))?
+        let refused_id = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_id
+        let gap_id = record(["E", "1", "email", "a@example.com",
+            "3", "0"])
+        gap_id.push(record(["E", "3", "email", "b@example.com",
+            "3", "0"]))
+        std.sys.write_text("q.wal", gap_id)?
+        let refused_gap = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_gap
+        let gap_token = record(["E", "1", "email", "a@example.com",
+            "3", "0"])
+        gap_token.push(record(["L", "1", "7", "30000"]))
+        std.sys.write_text("q.wal", gap_token)?
+        let refused_token = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_token
+        // Non-canonical numbers (leading zeros) are not writer output.
+        let body = "E\t01\temail\ta@example.com\t3\t0"
+        std.sys.write_text("q.wal", "${body}\t#c${crc32c(body)}\n")?
+        let refused_num = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_num
+    }
+}
+
+test "lease expiry boundary rejects stale settle and heartbeat at deadline" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let a = q.enqueue("email", "a@example.com", 3, 0)?
+        let b = q.enqueue("email", "b@example.com", 3, 0)?
+        let lease_a = q.dequeue_with_lease(0, 1000)?
+        let token_a = (lease_a ?? q.jobs[0].clone()).lease_token
+        // One ms before the deadline the holder still settles.
+        assert q.ack(a, token_a, 999)?
+        let lease_b = q.dequeue_with_lease(0, 1000)?
+        let token_b = (lease_b ?? q.jobs[0].clone()).lease_token
+        // At the deadline exactly the lease is lost: ack, fail, nack,
+        // heartbeat and extend all refuse and write nothing.
+        let before = std.sys.Fs.read_text("q.wal")?
+        assert !q.ack(b, token_b, 1000)?
+        assert q.fail(b, token_b, 1000, "late")? is .StaleLease
+        assert q.nack(b, token_b, 1000, "late")? is .StaleLease
+        assert !q.heartbeat(b, token_b, 1000)?
+        assert !q.extend_lease(b, token_b, 1000, 5000)?
+        // Forged neighbouring tokens never settle a live lease.
+        assert !q.ack(b, token_b + 1, 500)?
+        assert !q.ack(b, token_b - 1, 500)?
+        assert q.fail(b, token_b + 1, 500, "forged")? is .StaleLease
+        assert std.sys.Fs.read_text("q.wal")? == before
+        // Explicit recovery at the deadline, then redelivery under a
+        // fresh token; the old token stays fenced out afterwards.
+        assert q.recover_expired_leases(1000)? == 1
+        assert !q.ack(b, token_b, 1000)?
+        let again = q.dequeue_with_lease(1000, 1000)?
+        let token_b2 = (again ?? q.jobs[0].clone()).lease_token
+        assert token_b2 > token_b
+        assert !q.ack(b, token_b, 1500)?
+        assert !q.heartbeat(b, token_b, 1500)?
+        assert q.ack(b, token_b2, 1500)?
+        // Two writers racing at the deadline: the second writer
+        // cannot take the lease one ms early, takes it at the
+        // deadline under a fresh token, and the first holder's ack
+        // is fenced out even with a clock reading before it.
+        let w1 = Queue.open_shared("race.wal")?
+        let w2 = Queue.open_shared("race.wal")?
+        let rid = w1.enqueue("email", "r@example.com", 3, 0)?
+        let rlease = w1.dequeue_with_lease(0, 1000)?
+        let rtoken = (rlease ?? w1.jobs[0].clone()).lease_token
+        assert w2.dequeue_with_lease(999, 1000)? is .None
+        let rlease2 = w2.dequeue_with_lease(1000, 1000)?
+        assert (rlease2 ?? w2.jobs[0].clone()).id == rid
+        assert (rlease2 ?? w2.jobs[0].clone()).lease_token > rtoken
+        assert !w1.ack(rid, rtoken, 999)?
+        assert w2.ack(rid,
+            (rlease2 ?? w2.jobs[0].clone()).lease_token, 1000)?
+    }
+}
+
+test "idempotency conflict survives stale writer tombstone and forget reuse" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let b = Queue.open_shared("q.wal")?
+        let id = a.enqueue_idempotent("email", "a@example.com", 3, 0,
+            "order-7")?
+        // B is stale: same key with a different payload is a conflict
+        // after refresh, not a second job and not the original id.
+        let stale_conflict = try {
+            b.enqueue_idempotent("email", "evil@example.com", 3, 0,
+                "order-7")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert stale_conflict
+        assert b.pending_count() == 1
+        // Done + compacted: the tombstone fingerprint still rejects a
+        // different payload after reopen.
+        let leased = a.dequeue(0)?
+        assert a.ack(id, (leased ?? a.jobs[0].clone()).lease_token, 0)?
+        a.compact()?
+        let reopened = Queue.open_shared("q.wal")?
+        let tomb_conflict = try {
+            reopened.enqueue_idempotent("email", "evil@example.com", 3,
+                0, "order-7")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert tomb_conflict
+        assert reopened.pending_count() == 0
+        // B never saw the ack or the compaction; its stale view must
+        // refresh onto the tombstone and still conflict.
+        let stale_tomb_conflict = try {
+            b.enqueue_idempotent("email", "evil@example.com", 3, 0,
+                "order-7")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert stale_tomb_conflict
+        // After forget, the key may be reused for a different payload;
+        // the new fingerprint then binds, and the old one conflicts.
+        assert reopened.forget_idempotency_key("order-7")?
+        let fresh = reopened.enqueue_idempotent("email",
+            "evil@example.com", 3, 0, "order-7")?
+        assert fresh > id
+        let old_conflict = try {
+            reopened.enqueue_idempotent("email", "a@example.com", 3, 0,
+                "order-7")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert old_conflict
+        assert reopened.pending_count() == 1
+    }
+}
+
+test "compaction snapshot over wal cap fails fast on reopen until cap raised" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.max_wal_bytes = 200
+        options.recover_leases = false
+        let q = Queue.open_with_options("q.wal", options)?
+        let i: u64 = 0
+        loop {
+            if i >= 4 { break }
+            let _ = q.enqueue("email", "user-${i}@example.com", 3, 0)?
+            i = i + 1
+        }
+        assert std.sys.Fs.read_text("q.wal")?.len() <= 200
+        // Compaction is the cap remedy and is never refused for
+        // size, but a snapshot of four live jobs (N + 4 S + T) is
+        // larger than this cap: reopening under the same cap fails
+        // fast instead of reading past its bound, and raising the
+        // cap recovers every job. Nothing is silently dropped.
+        q.compact()?
+        assert std.sys.Fs.read_text("q.wal")?.len() > 200
+        let refused_open = try {
+            let _ = Queue.open_with_options("q.wal", options)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_open
+        let uncapped = Queue.open("q.wal")?
+        assert uncapped.pending_count() == 4
+        assert uncapped.dequeue(0)? is .Some(_)
+    }
+}
+
+test "enqueue by stale writer after compaction keeps ids and lease" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let b = Queue.open_shared("q.wal")?
+        let first = a.enqueue("email", "a@example.com", 3, 0)?
+        let leased = a.dequeue_with_lease(0, 10000)?
+        let token = (leased ?? a.jobs[0].clone()).lease_token
+        // B has seen nothing; A compacts, then stale B enqueues. The
+        // snapshot refresh must keep the lease and the id counter.
+        a.compact()?
+        let second = b.enqueue("email", "b@example.com", 3, 0)?
+        assert second == first + 1
+        assert b.leased_count() == 1
+        assert b.ack(first, token, 500)?
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 1
+        let job = reopened.dequeue(500)?
+        assert (job ?? reopened.jobs[0].clone()).id == second
+    }
+}
+
+test "r3 legacy record after modern is corruption not fencing bypass" {
+    provide { std.sys.MemFs } {
+        // Modern token-carrying lease, then a pre-0.4 tokenless ack
+        // (legacy checksum): the ack must not settle the lease.
+        let modern = record(["E", "1", "email", "a@example.com", "3", "0"])
+        modern.push(record(["L", "1", "1", "30000"]))
+        let legacy_ack_body = "A\t1"
+        let downgraded = "${modern}${legacy_ack_body}\t#${legacy_checksum(legacy_ack_body)}\n"
+        std.sys.write_text("q.wal", downgraded)?
+        let refused = try {
+            let _ = Queue.open_shared("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        // Same tokenless shape with a modern CRC is still a downgrade.
+        let crc_downgrade = "${modern}${record(["A", "1"])}"
+        std.sys.write_text("q2.wal", crc_downgrade)?
+        let refused2 = try {
+            let _ = Queue.open_shared("q2.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused2
+        // A legacy-checksum enqueue after a modern record likewise.
+        let legacy_e_body = "E\t2\temail\tb@example.com\t3\t0"
+        let mixed = "${modern}${legacy_e_body}\t#${legacy_checksum(legacy_e_body)}\n"
+        std.sys.write_text("q3.wal", mixed)?
+        let refused3 = try {
+            let _ = Queue.open_shared("q3.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused3
+    }
+}
+
+test "r3 hash chain detects deleted edited and plain appended records" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue_with_lease(0, 1000)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        assert q.extend_lease(id, token, 0, 5000)?
+        assert q.ack(id, token, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        let lines = log.split("\n")
+        // Deleting the X record leaves a sequentially valid log
+        // (E, L, A with matching token): only the chain can tell.
+        let deleted = "${lines[0]}\n${lines[1]}\n${lines[3]}\n"
+        std.sys.write_text("deleted.wal", deleted)?
+        let refused = try {
+            let _ = Queue.open_shared("deleted.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        // Editing a payload and recomputing its plain CRC breaks
+        // the chain link the next record carries.
+        let edited = "${record(["E", "1", "email", "evil@example.com", "3", "0"])}${lines[1]}\n${lines[2]}\n${lines[3]}\n"
+        std.sys.write_text("edited.wal", edited)?
+        let refused2 = try {
+            let _ = Queue.open_shared("edited.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused2
+        // A plain-CRC record appended after chained records is a
+        // downgrade, even with the next sequential id.
+        let appended = "${log}${record(["E", "2", "email", "b@example.com", "3", "0"])}"
+        std.sys.write_text("appended.wal", appended)?
+        let refused3 = try {
+            let _ = Queue.open_shared("appended.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused3
+        // Migration: a plain pre-chain log opens, new appends chain
+        // onto it, and the result reopens clean.
+        std.sys.write_text("plain.wal", record(["E", "1", "email", "a@example.com", "3", "0"]))?
+        let migrated = Queue.open_shared("plain.wal")?
+        let _ = migrated.enqueue("email", "b@example.com", 3, 0)?
+        let reopened = Queue.open_shared("plain.wal")?
+        assert reopened.pending_count() == 2
+    }
+}
+
+test "r3 heartbeat race and unbounded lease refused" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let b = Queue.open_shared("q.wal")?
+        let id = a.enqueue("email", "a@example.com", 3, 0)?
+        let leased = a.dequeue_with_lease(0, 1000)?
+        let token = (leased ?? a.jobs[0].clone()).lease_token
+        // Another writer heartbeating with a wrong token loses.
+        assert !b.heartbeat(id, token + 99, 500)?
+        // Holder heartbeats before the deadline; the job stays
+        // leased past the original deadline for other writers.
+        assert a.heartbeat(id, token, 500)?
+        assert b.dequeue(1500)? is .None
+        // An unbounded extension would wedge the job forever if
+        // the holder dies: refused, deadline unchanged.
+        assert !a.extend_lease(id, token, 500, 18446744073709551615)?
+        assert !a.extend_lease(id, token, 500, 86400001)?
+        assert a.ack(id, token, 2000)?
+        // Per-lease and configured timeouts are capped too.
+        let refused = try {
+            let _ = a.dequeue_with_lease(2000, 86400001)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        let options = queue_options()
+        options.lease_timeout_ms = 86400001
+        let refused2 = try {
+            let _ = Queue.open_with_options("other.wal", options)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused2
+    }
+}
+
+test "r3 poison job max attempts capped" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let refused = try {
+            let _ = q.enqueue("poison", "x", 1001, 0)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        assert q.pending_count() == 0
+        let _ = q.enqueue("poison", "x", 1000, 0)?
+        // Replay refuses an over-cap budget from a buggy writer.
+        std.sys.write_text("bad.wal", record(["E", "1", "poison", "x", "1001", "0"]))?
+        let refused2 = try {
+            let _ = Queue.open_shared("bad.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused2
+    }
+}
+
+test "r3 retry does not starve waiting job at zero backoff" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 0, 0)?
+        let poison = q.enqueue("flaky", "poison", 100, 0)?
+        let victim = q.enqueue("email", "victim@example.com", 3, 0)?
+        let first = q.dequeue(0)?
+        assert (first ?? q.jobs[0].clone()).id == poison
+        assert q.fail(poison, (first ?? q.jobs[0].clone()).lease_token, 0, "boom")? is .Retrying
+        // The retry is due immediately at the same instant, but the
+        // never-delivered waiting job goes first.
+        let next = q.dequeue(0)?
+        assert (next ?? q.jobs[0].clone()).id == victim
+        assert q.ack(victim, (next ?? q.jobs[0].clone()).lease_token, 0)?
+        let retry = q.dequeue(0)?
+        assert (retry ?? q.jobs[0].clone()).id == poison
+    }
+}
+
+test "r3 delayed job clock backward does not rewind" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 1000, 60000)?
+        let id = q.enqueue_at("report", "weekly", 3, 50000)?
+        let leased = q.dequeue(100000)?
+        assert (leased ?? q.jobs[0].clone()).id == id
+        // Clock jumps backward before the fail: backoff is computed
+        // from the latest time this instance has seen, so the retry
+        // is not instantly due in the rewound past.
+        assert q.fail(id, (leased ?? q.jobs[0].clone()).lease_token, 0, "boom")? is .Retrying
+        assert q.dequeue(50000)? is .None
+        assert q.dequeue(100999)? is .None
+        assert q.dequeue(101000)? is .Some(_)
+        // A job scheduled at u64::MAX could never be settled.
+        let refused = try {
+            let _ = q.enqueue_at("report", "never", 3, 18446744073709551615)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+    }
+}
+
+test "r3 forget idempotency key of dead job then reuse and compact" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue_idempotent("email", "a@example.com", 1, 0, "order-1")?
+        let leased = q.dequeue(0)?
+        assert q.fail(id, (leased ?? q.jobs[0].clone()).lease_token, 0, "boom")? is .DeadLettered
+        // Dead is terminal: the key can be forgotten without first
+        // purging the dead letter kept for inspection.
+        assert q.forget_idempotency_key("order-1")?
+        let reused = q.enqueue_idempotent("email", "b@example.com", 3, 0, "order-1")?
+        assert reused != id
+        // Requeueing the old dead job must not resurrect a second
+        // live job carrying the reused key into compaction.
+        assert q.requeue_dead(id, 0)?
+        q.compact()?
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 2
+        assert reopened.enqueue_idempotent("email", "b@example.com", 3, 0, "order-1")? == reused
+    }
+}
+
+test "r3 compaction stale writer idempotent retry not duplicated" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let b = Queue.open_shared("q.wal")?
+        let id = a.enqueue_idempotent("email", "a@example.com", 3, 0, "k1")?
+        let leased = a.dequeue(0)?
+        assert a.ack(id, (leased ?? a.jobs[0].clone()).lease_token, 0)?
+        a.compact()?
+        // B still holds the pre-compaction log; its producer retry
+        // after the compaction must return the original id.
+        assert b.enqueue_idempotent("email", "a@example.com", 3, 0, "k1")? == id
+        assert b.pending_count() == 0
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 0
+        assert reopened.idempotent_job_id("k1") is .Some(_)
+    }
+}
+
+test "r4 legacy leased compact reopen" {
+    provide { std.sys.MemFs } {
+        let legacy = legacy_record(["N", "2"])
+        legacy.push(legacy_record(["S", "1", "email", "a@example.com", "1",
+            "3", "0", "", "1"]))
+        std.sys.write_text("legacy.wal", legacy)?
+        let q = Queue.open_shared("legacy.wal")?
+        assert q.leased_count() == 1
+        q.compact()?
+        let reopened = Queue.open_shared("legacy.wal")?
+        assert reopened.pending_count() == 1
+        assert reopened.leased_count() == 1
+        // Same closure through a pre-0.4 tokenless lease record:
+        // compaction must not write a snapshot replay rejects.
+        let legacy_lease = legacy_record(["E", "1", "email",
+            "a@example.com", "3", "0"])
+        legacy_lease.push(legacy_record(["L", "1"]))
+        std.sys.write_text("legacy-lease.wal", legacy_lease)?
+        let leased_q = Queue.open_shared("legacy-lease.wal")?
+        assert leased_q.leased_count() == 1
+        leased_q.compact()?
+        let leased_reopened = Queue.open_shared("legacy-lease.wal")?
+        assert leased_reopened.leased_count() == 1
+        assert leased_reopened.ack(1,
+            leased_reopened.jobs[0].lease_token, 0)?
+    }
+}
+
+test "r4 crafted fail error over cap compact reopen" {
+    provide { std.sys.MemFs } {
+        let big = ""
+        let i: u64 = 0
+        loop {
+            if i >= 11000 { break }
+            big.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+            i = i + 1
+        }
+        assert big.len() > 1048576
+        let log = record(["E", "1", "email", "a@example.com", "3", "0"])
+        log.push(record(["L", "1", "1", "30000"]))
+        log.push(record(["F", "1", "1", "1000", big]))
+        std.sys.write_text("q.wal", log)?
+        let q = Queue.open_shared("q.wal")?
+        q.compact()?
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 1
+        assert reopened.jobs[0].last_error.len() <= MAX_JOB_ERROR_BYTES
+    }
+}
+
+test "r4 crafted run at max" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("q.wal", record(["E", "1", "email",
+            "a@example.com", "3", "18446744073709551615"]))?
+        let q = Queue.open_shared("q.wal")?
+        assert q.jobs[0].run_at_ms < 18446744073709551615
+    }
+}
+
+test "r4 unicode idempotency keys" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let nfc = match try std.bytes.to_str([99, 97, 102, 195, 169]) {
+            .Ok(t) => t, .Err(_) => "",
+        }
+        let nfd = match try std.bytes.to_str([99, 97, 102, 101, 204, 129]) {
+            .Ok(t) => t, .Err(_) => "",
+        }
+        let a = q.enqueue_idempotent("email", "a@example.com", 3, 0, nfc)?
+        assert q.enqueue_idempotent("email", "a@example.com", 3, 0, nfc)? == a
+        // The decomposed spelling is a different byte string: it is
+        // refused loudly instead of silently creating a duplicate.
+        let refused = try {
+            q.enqueue_idempotent("email", "a@example.com", 3, 0, nfd)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        assert q.pending_count() == 1
+    }
+}
+
+test "r4 control char key and payload wal injection" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let esc_key = match try std.bytes.to_str([107, 27, 91, 51, 49, 109]) {
+            .Ok(t) => t, .Err(_) => "",
+        }
+        let refused = try {
+            q.enqueue_idempotent("email", "a@example.com", 3, 0, esc_key)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        // Structural injection attempt through payload fields.
+        let id = q.enqueue("email", "x\tA\t1\t1\nE\t2\temail\tevil", 3, 0)?
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 1
+        let leased = reopened.dequeue(0)?
+        assert (leased ?? reopened.jobs[0].clone()).id == id
+    }
+}
+
+test "r4 payload cap boundary and escaped wal cap" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.max_wal_bytes = 4096
+        options.recover_leases = false
+        let q = Queue.open_with_options("q.wal", options)?
+        // Payload under the per-job cap but escaping expands it past
+        // the WAL cap: refused before writing, id not burned.
+        let tabs = ""
+        let i: u64 = 0
+        loop {
+            if i >= 2000 { break }
+            tabs.push("\t")
+            i = i + 1
+        }
+        let refused = try {
+            q.enqueue("email", tabs, 3, 0)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        assert q.pending_count() == 0
+        assert q.enqueue("email", "small", 3, 0)? == 1
+        // Per-job cap boundary on a fresh uncapped queue.
+        let big_q = Queue.open_shared("big.wal")?
+        let payload = ""
+        let j: u64 = 0
+        loop {
+            if j >= 1048576 { break }
+            payload.push("x")
+            j = j + 1
+        }
+        let _ = big_q.enqueue("blob", payload, 1, 0)?
+        payload.push("x")
+        let refused2 = try {
+            big_q.enqueue("blob", payload, 1, 0)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused2
+        assert big_q.pending_count() == 1
+    }
+}
+
+test "r4 dead letter requeue loop bounded by wal cap" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.max_wal_bytes = 8192
+        options.recover_leases = false
+        options.base_backoff_ms = 0
+        options.max_backoff_ms = 0
+        let q = Queue.open_with_options("q.wal", options)?
+        let id = q.enqueue("poison", "x", 1, 0)?
+        let cycles: u64 = 0
+        let refused = false
+        loop {
+            if cycles >= 500 { break }
+            let step = try {
+                let leased = q.dequeue(0)?
+                let token = (leased ?? q.jobs[0].clone()).lease_token
+                let _ = q.fail(id, token, 0, "boom")?
+                let _ = q.requeue_dead(id, 0)?
+                true
+            } catch { std.Malformed{..} => false, _ => ? }
+            if !step { refused = true; break }
+            cycles = cycles + 1
+        }
+        assert refused
+        assert cycles < 500
+        // Compaction is the remedy and the queue still opens.
+        q.compact()?
+        let reopened = Queue.open_with_options("q.wal", options)?
+        assert reopened.pending_count() + reopened.dead_letters().len() == 1
+    }
+}
+
+test "r4 compaction race stale ack and double compact" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let b = Queue.open_shared("q.wal")?
+        let id = a.enqueue_idempotent("email", "a@example.com", 1, 0, "k-race")?
+        let leased = a.dequeue_with_lease(0, 10000)?
+        let token = (leased ?? a.jobs[0].clone()).lease_token
+        a.compact()?
+        a.compact()?
+        // Stale B settles through the snapshot under the same token.
+        assert b.ack(id, token, 500)?
+        assert b.enqueue_idempotent("email", "a@example.com", 1, 0, "k-race")? == id
+        assert b.pending_count() == 0
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 0
+        assert reopened.enqueue("email", "next@example.com", 3, 0)? == id + 1
+    }
+}
+
+test "r4 crafted dead and requeue records normalize" {
+    provide { std.sys.MemFs } {
+        let log = record(["E", "1", "email", "a@example.com", "1", "0"])
+        log.push(record(["L", "1", "1", "30000"]))
+        log.push(record(["D", "1", "1", ""]))
+        log.push(record(["R", "1", "18446744073709551615"]))
+        std.sys.write_text("q.wal", log)?
+        let q = Queue.open_shared("q.wal")?
+        assert q.jobs[0].run_at_ms < 18446744073709551615
+        assert q.jobs[0].last_error == "(no error message)"
+        q.compact()?
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 1
+    }
+}
+
+test "r4 control bytes escaped in wal and canonical codes only" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let payload = match try std.bytes.to_str(
+            [97, 27, 91, 51, 49, 109, 0, 7, 127, 98]) {
+            .Ok(t) => t, .Err(_) => "",
+        }
+        let _ = q.enqueue("email", payload, 3, 0)?
+        // The WAL line itself carries no raw control byte besides
+        // its tab separators and terminating newline.
+        let raw = std.sys.Fs.read("q.wal")?
+        let i: u64 = 0
+        loop {
+            if i >= raw.len() { break }
+            let b = raw[i]
+            assert b == 9 || b == 10 || (b >= 32 && b != 127)
+            i = i + 1
+        }
+        let reopened = Queue.open_shared("q.wal")?
+        let leased = reopened.dequeue(0)?
+        assert (leased ?? reopened.jobs[0].clone()).payload == payload
+        // A canonical control code in a crafted record decodes; an
+        // encoding of a printable byte or a lowercase code does not.
+        std.sys.write_text("canon.wal", record(["E", "1", "email",
+            "a%1Bb", "3", "0"]))?
+        let canon = Queue.open_shared("canon.wal")?
+        assert canon.jobs[0].payload.len() == 3
+        std.sys.write_text("printable.wal", record(["E", "1", "email",
+            "%41", "3", "0"]))?
+        let refused = try {
+            let _ = Queue.open_shared("printable.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        std.sys.write_text("lower.wal", record(["E", "1", "email",
+            "a%0ab", "3", "0"]))?
+        let refused2 = try {
+            let _ = Queue.open_shared("lower.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused2
+        // Kinds and keys with terminal controls are refused at
+        // enqueue; the payload above remains opaque data.
+        let esc_kind = match try std.bytes.to_str([101, 27, 91, 109]) {
+            .Ok(t) => t, .Err(_) => "",
+        }
+        let refused3 = try {
+            q.enqueue(esc_kind, "x", 3, 0)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused3
+        // A legacy WAL whose key predates identifier hygiene still
+        // deduplicates a producer retry of that exact key.
+        let nfd = match try std.bytes.to_str([99, 97, 102, 101, 204, 129]) {
+            .Ok(t) => t, .Err(_) => "",
+        }
+        std.sys.write_text("legacy-key.wal", record(["E", "1", "email",
+            "a@example.com", "3", "0", nfd.clone()]))?
+        let legacy_q = Queue.open_shared("legacy-key.wal")?
+        assert legacy_q.enqueue_idempotent("email", "a@example.com",
+            3, 0, nfd)? == 1
+        assert legacy_q.pending_count() == 1
+    }
+}
+
+test "r4 fail error controls sanitized unicode kept" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 1, 0)?
+        let leased = q.dequeue(0)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        let evil = match try std.bytes.to_str(
+            [27, 91, 51, 49, 109, 195, 169, 10, 9]) {
+            .Ok(t) => t, .Err(_) => "",
+        }
+        assert q.fail(id, token, 0, evil)? is .DeadLettered
+        let stored = q.dead_letters()[0].last_error
+        assert stored[0..1] == "?"
+        assert stored.len() == 9
     }
 }
