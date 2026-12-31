@@ -205,6 +205,41 @@ pub fn kafka_decode_response_frame(data: Vec<u8>, flexible: bool, max_size: u64)
     }
 }
 
+// Truncated-vs-corrupt classification for stream buffering, as in
+// amqp_decode_frame_classified: fewer bytes than the length prefix
+// declares is .Truncated; a negative or over-cap declared size, or
+// invalid header contents inside a complete frame, is .Corrupt.
+fn kafka_frame_truncation(data: Vec<u8>, max_size: u64) -> Option<DecodeError> {
+    if data.len() < 4 { return .Some(decode_truncated(data.len())) }
+    let raw = data[0].to_u64() * 16777216 + data[1].to_u64() * 65536
+        + data[2].to_u64() * 256 + data[3].to_u64()
+    if raw >= 2147483648 || raw > max_size {
+        return .Some(decode_corrupt(0))
+    }
+    if data.len() < 4 + raw {
+        return .Some(decode_truncated(data.len()))
+    }
+    .None
+}
+
+pub fn kafka_decode_request_frame_classified(data: Vec<u8>, flexible: bool, max_size: u64) -> Result<KafkaDecodedRequest, DecodeError> {
+    let early = kafka_frame_truncation(data, max_size)
+    if early is .Some(_) { return .Err(early ?? decode_corrupt(0)) }
+    match try kafka_decode_request_frame(data, flexible, max_size) {
+        .Ok(decoded) => .Ok(decoded),
+        .Err(_) => .Err(decode_corrupt(4)),
+    }
+}
+
+pub fn kafka_decode_response_frame_classified(data: Vec<u8>, flexible: bool, max_size: u64) -> Result<KafkaDecodedResponse, DecodeError> {
+    let early = kafka_frame_truncation(data, max_size)
+    if early is .Some(_) { return .Err(early ?? decode_corrupt(0)) }
+    match try kafka_decode_response_frame(data, flexible, max_size) {
+        .Ok(decoded) => .Ok(decoded),
+        .Err(_) => .Err(decode_corrupt(4)),
+    }
+}
+
 // ---------- Metadata API, version 9 (flexible) ----------
 //
 // Request body:

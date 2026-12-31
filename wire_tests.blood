@@ -484,3 +484,63 @@ test "kafka decoding fails closed" {
     } catch { std.Malformed{..} => false }
     assert !bad_utf8
 }
+
+fn amqp_classified_kind(data: Vec<u8>, max_payload: u64) -> str {
+    match amqp_decode_frame_classified(data, max_payload) {
+        .Ok(_) => "ok",
+        .Err(e) => if e.kind is .Truncated { "truncated" } else { "corrupt" },
+    }
+}
+
+fn kafka_req_classified_kind(data: Vec<u8>) -> str {
+    match kafka_decode_request_frame_classified(data, true, 1048576) {
+        .Ok(_) => "ok",
+        .Err(e) => if e.kind is .Truncated { "truncated" } else { "corrupt" },
+    }
+}
+
+fn kafka_resp_classified_kind(data: Vec<u8>) -> str {
+    match kafka_decode_response_frame_classified(data, true, 1048576) {
+        .Ok(_) => "ok",
+        .Err(e) => if e.kind is .Truncated { "truncated" } else { "corrupt" },
+    }
+}
+
+test "codec classified distinguishes truncated from corrupt" {
+    // AMQP heartbeat frame: every proper prefix is truncated, the
+    // whole frame is ok, and no suffix can fix a bad type/end octet.
+    let heartbeat = unhex("08000000000000ce")
+    assert amqp_classified_kind(heartbeat.slice(0, 0), 131072) == "truncated"
+    assert amqp_classified_kind(heartbeat.slice(0, 3), 131072) == "truncated"
+    assert amqp_classified_kind(heartbeat.slice(0, 7), 131072) == "truncated"
+    assert amqp_classified_kind(heartbeat, 131072) == "ok"
+    assert amqp_classified_kind(unhex("09000000000000ce"), 131072) == "corrupt"
+    assert amqp_classified_kind(unhex("09"), 131072) == "corrupt"
+    assert amqp_classified_kind(unhex("08000000000000cf"), 131072) == "corrupt"
+    // Declared payload over the cap is corrupt even before its bytes
+    // arrive; within the cap but incomplete is truncated.
+    assert amqp_classified_kind(unhex("03000100010000"), 131072) == "corrupt"
+    assert amqp_classified_kind(unhex("0300010000000568656c"), 131072) == "truncated"
+    // Heartbeat on a nonzero channel is a shape violation: corrupt.
+    assert amqp_classified_kind(unhex("08000100000000ce"), 131072) == "corrupt"
+
+    // Kafka: short length prefix or short body is truncated;
+    // negative/over-cap declared size is corrupt; a complete frame
+    // with invalid header contents is corrupt, not truncated.
+    let resp = kafka_encode_response_frame(7, true, unhex("0102"))?
+    assert kafka_resp_classified_kind(resp.slice(0, 2)) == "truncated"
+    assert kafka_resp_classified_kind(resp.slice(0, resp.len() - 1)) == "truncated"
+    assert kafka_resp_classified_kind(resp) == "ok"
+    assert kafka_resp_classified_kind(unhex("ffffffff")) == "corrupt"
+    assert kafka_resp_classified_kind(unhex("7fffffff00030009")) == "corrupt"
+    // Complete 2-byte frame too short to hold a correlation id.
+    assert kafka_resp_classified_kind(unhex("000000020102")) == "corrupt"
+    let req = kafka_encode_request_frame(KafkaRequestHeader {
+        api_key: 3, api_version: 9, correlation_id: 1,
+        client_id: .Some("t"), flexible: true,
+    }, Vec.new<u8>())?
+    assert kafka_req_classified_kind(req.slice(0, req.len() - 1)) == "truncated"
+    assert kafka_req_classified_kind(req) == "ok"
+    // Complete frame whose api key is negative: corrupt.
+    assert kafka_req_classified_kind(unhex("0000000bffff000000000001ffff00")) == "corrupt"
+}

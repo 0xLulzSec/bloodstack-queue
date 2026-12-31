@@ -9,6 +9,35 @@ namespace bloodstack_queue
 // Encoders validate field ranges before writing anything, so a value
 // that cannot be represented on the wire fails rather than truncating.
 
+// Why a frame decode failed, for stream consumers: Truncated means
+// the bytes so far are a valid prefix and more input may complete
+// the frame (buffer and retry); Corrupt means no suffix can fix it
+// (bad type, oversized declaration, bad end octet, invalid contents
+// of a complete frame) and the stream should be abandoned. The
+// plain decoders fail with std.Malformed for both; the *_classified
+// frame decoders return this instead.
+@derive(Copy)
+pub enum DecodeErrorKind {
+    Truncated
+    Corrupt
+}
+
+@derive(Copy)
+pub struct DecodeError {
+    pub kind: DecodeErrorKind
+    // Byte offset where decoding stopped: input length for a
+    // truncated frame, the offending field for a corrupt one.
+    pub at: u64
+}
+
+fn decode_truncated(at: u64) -> DecodeError {
+    DecodeError { kind: .Truncated, at: at }
+}
+
+fn decode_corrupt(at: u64) -> DecodeError {
+    DecodeError { kind: .Corrupt, at: at }
+}
+
 struct WireReader {
     data: Vec<u8>
     pos: u64

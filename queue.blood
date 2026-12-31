@@ -37,6 +37,15 @@ namespace bloodstack_queue
 // lifetime (single-owner mode) until `close()` returns the plain queue; other library writers
 // block on a real filesystem, or fail where locks do not wait.
 //
+// Enqueue can carry an idempotency key (enqueue_idempotent): the
+// first write wins, a retry with the same key and the same
+// kind/payload/max_attempts returns the original job id and writes
+// no record, and reusing the key for a different job is rejected
+// with std.Malformed. Keys survive restart and compaction (a done
+// job's key is kept as a tombstone record) until the operator drops
+// a tombstone with forget_idempotency_key, so a producer that
+// crashes after appending but before seeing the id can safely retry.
+//
 // Time is explicit: callers pass `now_ms` (milliseconds, any epoch)
 // to enqueue/dequeue/ack/fail/work, which keeps delayed jobs, lease
 // deadlines and retry backoff deterministic and testable without a
@@ -49,6 +58,7 @@ namespace bloodstack_queue
 // and message caps live with the clients (client.blood).
 pub const MAX_JOB_KIND_BYTES: u64 = 1024
 pub const MAX_JOB_PAYLOAD_BYTES: u64 = 1048576
+pub const MAX_IDEMPOTENCY_KEY_BYTES: u64 = 512
 
 pub struct Job {
     pub id: u64
@@ -65,7 +75,20 @@ pub struct Job {
     // The current lease is valid while now_ms < lease_deadline_ms;
     // 0 when not leased.
     pub lease_deadline_ms: u64
+    // Idempotency key the job was enqueued with; "" when none.
+    pub idempotency_key: str
     state: u64
+}
+
+// One retained idempotency key: the job it created and the request
+// fingerprint a retry must match. Entries outlive done jobs (as
+// compaction tombstones) until explicitly forgotten.
+struct IdemEntry {
+    key: str
+    id: u64
+    kind: str
+    payload: str
+    max_attempts: u64
 }
 
 @derive(Copy)
@@ -95,6 +118,7 @@ pub struct Queue {
     // against the file under the lock to detect other writers.
     log: str
     jobs: Vec<Job>
+    idem: Vec<IdemEntry>
     next_id: u64
     next_token: u64
     base_backoff_ms: u64
@@ -399,6 +423,7 @@ priv fn Queue.blank(path: str, options: QueueOptions) -> Queue {
         path: path.clone(),
         log: "",
         jobs: Vec.new<Job>(),
+        idem: Vec.new<IdemEntry>(),
         next_id: 1,
         next_token: 1,
         base_backoff_ms: options.base_backoff_ms,
@@ -479,6 +504,7 @@ priv fn Queue.open_body(mut q: Queue, options: QueueOptions) needs { std.sys.Fs 
 // (a complete record that does not validate).
 priv fn Queue.replay(mut q: Queue, raw: Vec<u8>) -> (u64, str, u64) {
     q.jobs = Vec.new<Job>()
+    q.idem = Vec.new<IdemEntry>()
     q.next_id = 1
     q.next_token = 1
     let (offset, status) = q.apply_raw(raw, 0)
@@ -596,6 +622,8 @@ priv fn Queue.refresh_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.
         if !q.diverged && text.len() > q.log.len() && text.starts_with(q.log) {
             let saved_jobs = Vec.new<Job>()
             for j in q.jobs { saved_jobs.push(j.clone()) }
+            let saved_idem = Vec.new<IdemEntry>()
+            for e in q.idem { saved_idem.push(e.clone()) }
             let saved_next_id = q.next_id
             let saved_next_token = q.next_token
             let (end, status) = q.apply_raw(raw, q.log.len())
@@ -605,6 +633,7 @@ priv fn Queue.refresh_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.
                 return
             }
             q.jobs = saved_jobs
+            q.idem = saved_idem
             q.next_id = saved_next_id
             q.next_token = saved_next_token
         }
@@ -721,6 +750,8 @@ priv fn Queue.recover_expired_locked(mut q: Queue, now_ms: u64) -> u64 needs { s
 //   V  LEASED -> READY (expired-lease recovery), token must match
 //   X  LEASED -> LEASED, token matches, deadline moves forward
 //   R  DEAD -> READY, attempts reset
+//   K  idempotency tombstone for a done job dropped by compaction
+//   G  forget an idempotency tombstone (job done or already dropped)
 //   N  compaction header: id/token counters never move backward
 //   S  compaction snapshot of a live (non-done) job
 // Record shapes without token/deadline fields are the pre-0.4 log
@@ -748,7 +779,7 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
         q.next_id = next_id_v
         return true
     }
-    if op == "E" && f.len() == 6 {
+    if op == "E" && (f.len() == 6 || f.len() == 7) {
         let id = parse_num(f[1])
         let kind = unescape(f[2])
         let payload = unescape(f[3])
@@ -761,22 +792,41 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
             || (kind ?? "").len() > MAX_JOB_KIND_BYTES
             || (payload ?? "").len() > MAX_JOB_PAYLOAD_BYTES
             || (max_attempts ?? 0) < 1 { return false }
+        let key: str = ""
+        if f.len() == 7 {
+            let parsed_key = unescape(f[6])
+            if parsed_key is .None { return false }
+            key = parsed_key ?? ""
+            // A keyed enqueue is written once; a second record with
+            // the same key means the log was not written by a writer
+            // that deduplicates, so it is corruption, not a retry.
+            if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+                || q.find_idem(key) is .Some(_) { return false }
+        }
         q.jobs.push(Job {
             id: id_v,
-            kind: kind ?? "",
-            payload: payload ?? "",
+            kind: (kind ?? "").clone(),
+            payload: (payload ?? "").clone(),
             attempts: 0,
             max_attempts: max_attempts ?? 0,
             run_at_ms: run_at ?? 0,
             last_error: "",
             lease_token: 0,
             lease_deadline_ms: 0,
+            idempotency_key: key.clone(),
             state: READY,
         })
+        if !key.is_empty() {
+            q.idem.push(IdemEntry {
+                key: key.clone(), id: id_v, kind: (kind ?? "").clone(),
+                payload: (payload ?? "").clone(),
+                max_attempts: max_attempts ?? 0,
+            })
+        }
         q.next_id = id_v + 1
         return true
     }
-    if op == "S" && (f.len() == 9 || f.len() == 11) {
+    if op == "S" && (f.len() == 9 || f.len() == 11 || f.len() == 12) {
         let id = parse_num(f[1])
         let kind = unescape(f[2])
         let payload = unescape(f[3])
@@ -800,7 +850,17 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
         if q.find(id_v) is .Some(_) { return false }
         let token: u64 = 0
         let deadline: u64 = 0
-        if f.len() == 11 {
+        let key: str = ""
+        if f.len() == 12 {
+            let parsed_key = unescape(f[11])
+            if parsed_key is .None { return false }
+            key = parsed_key ?? ""
+            if key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+                || (!key.is_empty() && q.find_idem(key) is .Some(_)) {
+                return false
+            }
+        }
+        if f.len() >= 11 {
             let parsed_token = parse_num(f[9])
             let parsed_deadline = parse_num(f[10])
             if parsed_token is .None || parsed_deadline is .None {
@@ -821,16 +881,24 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
         }
         q.jobs.push(Job {
             id: id_v,
-            kind: kind ?? "",
-            payload: payload ?? "",
+            kind: (kind ?? "").clone(),
+            payload: (payload ?? "").clone(),
             attempts: attempts ?? 0,
             max_attempts: max_attempts ?? 0,
             run_at_ms: run_at ?? 0,
             last_error: last_error ?? "",
             lease_token: token,
             lease_deadline_ms: deadline,
+            idempotency_key: key.clone(),
             state: state_v,
         })
+        if !key.is_empty() {
+            q.idem.push(IdemEntry {
+                key: key.clone(), id: id_v, kind: (kind ?? "").clone(),
+                payload: (payload ?? "").clone(),
+                max_attempts: max_attempts ?? 0,
+            })
+        }
         if id_v >= q.next_id { q.next_id = id_v + 1 }
         return true
     }
@@ -985,7 +1053,57 @@ priv fn Queue.apply(mut q: Queue, f: Vec<str>) -> bool {
         if (job ?? q.jobs[0].clone()).state != DEAD { return false }
         return q.mutate(id ?? 0, READY, 0, 0, false, run_at ?? 0, true, "", true, true)
     }
+    if op == "K" && f.len() == 6 {
+        // Compaction tombstone: the job is done and dropped, but its
+        // key still deduplicates producer retries.
+        let id = parse_num(f[1])
+        let key = unescape(f[2])
+        let kind = unescape(f[3])
+        let payload = unescape(f[4])
+        let max_attempts = parse_num(f[5])
+        if id is .None || key is .None || kind is .None
+            || payload is .None || max_attempts is .None { return false }
+        let id_v = id ?? 0
+        if id_v < 1 || id_v >= q.next_id
+            || (key ?? "").is_empty()
+            || (key ?? "").len() > MAX_IDEMPOTENCY_KEY_BYTES
+            || (kind ?? "").is_empty()
+            || (kind ?? "").len() > MAX_JOB_KIND_BYTES
+            || (payload ?? "").len() > MAX_JOB_PAYLOAD_BYTES
+            || (max_attempts ?? 0) < 1
+            || q.find(id_v) is .Some(_)
+            || q.find_idem(key ?? "") is .Some(_) { return false }
+        q.idem.push(IdemEntry {
+            key: (key ?? "").clone(), id: id_v, kind: (kind ?? "").clone(),
+            payload: (payload ?? "").clone(),
+            max_attempts: max_attempts ?? 0,
+        })
+        return true
+    }
+    if op == "G" && f.len() == 2 {
+        let key = unescape(f[1])
+        if key is .None { return false }
+        let entry = q.find_idem(key ?? "")
+        if entry is .None { return false }
+        let job = q.find((entry ?? q.idem[0].clone()).id)
+        if job is .Some(_) && (job ?? q.jobs[0].clone()).state != DONE {
+            return false
+        }
+        let kept = Vec.new<IdemEntry>()
+        for e in q.idem {
+            if e.key != (key ?? "") { kept.push(e.clone()) }
+        }
+        q.idem = kept
+        return true
+    }
     false
+}
+
+priv fn Queue.find_idem(q: Queue, key: str) -> Option<IdemEntry> {
+    for e in q.idem {
+        if e.key == key { return .Some(e.clone()) }
+    }
+    .None
 }
 
 // Apply an already-validated transition in memory.
@@ -1066,13 +1184,39 @@ pub fn Queue.enqueue_at(mut q: Queue, kind: str, payload: str, max_attempts: u64
 }
 
 priv fn Queue.enqueue_at_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.enqueue_keyed_locked(kind, payload, max_attempts, run_at_ms, "")?
+}
+
+priv fn Queue.enqueue_keyed_locked(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if kind.is_empty() || kind.len() > MAX_JOB_KIND_BYTES
         || payload.len() > MAX_JOB_PAYLOAD_BYTES
-        || max_attempts == 0 || q.next_id == std.u64.MAX {
+        || key.len() > MAX_IDEMPOTENCY_KEY_BYTES
+        || max_attempts == 0 {
         fail std.Malformed { at: 0 }
     }
+    if !key.is_empty() {
+        let existing = q.find_idem(key)
+        if existing is .Some(_) {
+            let entry = existing ?? q.idem[0].clone()
+            // Same key, same job: a producer retry. Return the
+            // original id and write nothing, whatever state the job
+            // is in now; the first write's schedule stands. Same key,
+            // different job: a producer bug, rejected loudly instead
+            // of silently returning an unrelated job.
+            if entry.kind == kind && entry.payload == payload
+                && entry.max_attempts == max_attempts {
+                return entry.id
+            }
+            fail std.Malformed { at: 0 }
+        }
+    }
+    if q.next_id == std.u64.MAX { fail std.Malformed { at: 0 } }
     let id = q.next_id
-    q.append_locked(["E", "${id}", escape(kind), escape(payload), "${max_attempts}", "${run_at_ms}"])?
+    if key.is_empty() {
+        q.append_locked(["E", "${id}", escape(kind), escape(payload), "${max_attempts}", "${run_at_ms}"])?
+    } else {
+        q.append_locked(["E", "${id}", escape(kind), escape(payload), "${max_attempts}", "${run_at_ms}", escape(key)])?
+    }
     q.jobs.push(Job {
         id: id,
         kind: kind.clone(),
@@ -1083,10 +1227,93 @@ priv fn Queue.enqueue_at_locked(mut q: Queue, kind: str, payload: str, max_attem
         last_error: "",
         lease_token: 0,
         lease_deadline_ms: 0,
+        idempotency_key: key.clone(),
         state: READY,
     })
+    if !key.is_empty() {
+        q.idem.push(IdemEntry {
+            key: key.clone(), id: id, kind: kind.clone(),
+            payload: payload.clone(), max_attempts: max_attempts,
+        })
+    }
     q.next_id = id + 1
     id
+}
+
+// Enqueue with an idempotency key, due immediately at `now_ms`.
+// The first call creates the job; a retry with the same key and the
+// same kind/payload/max_attempts returns the original id and writes
+// no record, even after the job completed, the queue reopened, or
+// the WAL compacted. Reusing the key for a different kind, payload
+// or max_attempts, an empty key, or a key over
+// MAX_IDEMPOTENCY_KEY_BYTES is rejected with std.Malformed and
+// writes nothing. The schedule of the first write stands: a retry
+// does not move run_at_ms.
+pub fn Queue.enqueue_idempotent(mut q: Queue, kind: str, payload: str, max_attempts: u64, now_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    q.enqueue_at_idempotent(kind, payload, max_attempts, now_ms, key)?
+}
+
+pub fn Queue.enqueue_at_idempotent(mut q: Queue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if key.is_empty() { fail std.Malformed { at: 0 } }
+    let held = q.begin()?
+    let result = try { q.enqueue_keyed_locked(kind, payload, max_attempts, run_at_ms, key)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+// The job id a retained idempotency key created, as of the last
+// operation or reload(); None when the key is unknown or forgotten.
+pub fn Queue.idempotent_job_id(q: Queue, key: str) -> Option<u64> {
+    let entry = q.find_idem(key)
+    if entry is .None { return .None }
+    .Some((entry ?? q.idem[0].clone()).id)
+}
+
+// Drop a retained idempotency key so it can be reused for a new job.
+// Only a tombstone can be forgotten: the job must be done (or already
+// dropped by compaction). Forgetting a live job's key, or an unknown
+// key, is false and writes no record. This is the retention bound:
+// keys are kept until forgotten, so producers that mint unbounded
+// keys should forget them once retries are no longer possible.
+pub fn Queue.forget_idempotency_key(mut q: Queue, key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let held = q.begin()?
+    let result = try { q.forget_idem_locked(key)? } catch {
+        std.sys.IoError { kind, path } => {
+            Queue.end(move held)
+            fail std.sys.IoError { kind: kind, path: path }
+        },
+        std.Malformed { at } => {
+            Queue.end(move held)
+            fail std.Malformed { at: at }
+        },
+    }
+    Queue.end(move held)
+    result
+}
+
+priv fn Queue.forget_idem_locked(mut q: Queue, key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entry = q.find_idem(key)
+    if entry is .None { return false }
+    let job = q.find((entry ?? q.idem[0].clone()).id)
+    if job is .Some(_) && (job ?? q.jobs[0].clone()).state != DONE {
+        return false
+    }
+    q.append_locked(["G", escape(key)])?
+    let kept = Vec.new<IdemEntry>()
+    for e in q.idem {
+        if e.key != key { kept.push(e.clone()) }
+    }
+    q.idem = kept
+    true
 }
 
 // Lease the oldest due job (FIFO among jobs due at `now_ms`, counting
@@ -1420,6 +1647,19 @@ priv fn Queue.compact_locked(mut q: Queue) needs { std.sys.Fs } fails { std.sys.
                 "${j.attempts}", "${j.max_attempts}", "${j.run_at_ms}",
                 escape(j.last_error), "${j.state}",
                 "${j.lease_token}", "${j.lease_deadline_ms}",
+                escape(j.idempotency_key),
+            ]))
+        }
+    }
+    // Done jobs are dropped, but their idempotency keys stay as
+    // tombstones so a producer retry after compaction still returns
+    // the original id instead of creating a duplicate job.
+    for e in q.idem {
+        let job = q.find(e.id)
+        if job is .None || (job ?? q.jobs[0].clone()).state == DONE {
+            out.push(record([
+                "K", "${e.id}", escape(e.key), escape(e.kind),
+                escape(e.payload), "${e.max_attempts}",
             ]))
         }
     }
@@ -1461,6 +1701,18 @@ pub fn ExclusiveQueue.enqueue(mut owner: ExclusiveQueue, kind: str, payload: str
 
 pub fn ExclusiveQueue.enqueue_at(mut owner: ExclusiveQueue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     owner.q.enqueue_at(kind, payload, max_attempts, run_at_ms)?
+}
+
+pub fn ExclusiveQueue.enqueue_idempotent(mut owner: ExclusiveQueue, kind: str, payload: str, max_attempts: u64, now_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.enqueue_idempotent(kind, payload, max_attempts, now_ms, key)?
+}
+
+pub fn ExclusiveQueue.enqueue_at_idempotent(mut owner: ExclusiveQueue, kind: str, payload: str, max_attempts: u64, run_at_ms: u64, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.enqueue_at_idempotent(kind, payload, max_attempts, run_at_ms, key)?
+}
+
+pub fn ExclusiveQueue.forget_idempotency_key(mut owner: ExclusiveQueue, key: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    owner.q.forget_idempotency_key(key)?
 }
 
 pub fn ExclusiveQueue.dequeue(mut owner: ExclusiveQueue, now_ms: u64) -> Option<Job> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {

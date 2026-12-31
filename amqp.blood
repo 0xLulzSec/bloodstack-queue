@@ -156,6 +156,41 @@ pub fn amqp_decode_frame(data: Vec<u8>, max_payload: u64) -> AmqpDecodedFrame fa
     }
 }
 
+// amqp_decode_frame with truncated-vs-corrupt classification for
+// stream buffering: a valid frame prefix shorter than its declared
+// length is .Truncated (append more bytes and retry); an invalid
+// frame type, an over-cap declaration, a shape violation, or a bad
+// end octet is .Corrupt at any length, because no suffix fixes it.
+pub fn amqp_decode_frame_classified(data: Vec<u8>, max_payload: u64) -> Result<AmqpDecodedFrame, DecodeError> {
+    if data.len() >= 1 {
+        let frame_type = data[0].to_u64()
+        if frame_type != AMQP_FRAME_METHOD && frame_type != AMQP_FRAME_HEADER
+            && frame_type != AMQP_FRAME_BODY
+            && frame_type != AMQP_FRAME_HEARTBEAT {
+            return .Err(decode_corrupt(0))
+        }
+    }
+    if data.len() < 7 { return .Err(decode_truncated(data.len())) }
+    let frame_type = data[0].to_u64()
+    let channel = data[1].to_u64() * 256 + data[2].to_u64()
+    let size = data[3].to_u64() * 16777216 + data[4].to_u64() * 65536
+        + data[5].to_u64() * 256 + data[6].to_u64()
+    if size > max_payload { return .Err(decode_corrupt(3)) }
+    let shape_ok = match try amqp_check_frame_shape(frame_type, channel, size) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !shape_ok { return .Err(decode_corrupt(0)) }
+    if data.len() < 7 + size + 1 {
+        return .Err(decode_truncated(data.len()))
+    }
+    if data[7 + size] != 206 { return .Err(decode_corrupt(7 + size)) }
+    match try amqp_decode_frame(data, max_payload) {
+        .Ok(decoded) => .Ok(decoded),
+        .Err(_) => .Err(decode_corrupt(0)),
+    }
+}
+
 // ---------- primitive fields ----------
 
 fn amqp_shortstr(s: str) -> Vec<u8> fails { std.Malformed } {

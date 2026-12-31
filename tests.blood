@@ -838,3 +838,213 @@ test "recover expired leases releases only past-deadline leases" {
         let _ = b
     }
 }
+
+test "idempotent enqueue deduplicates retries across writers and reopen" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let b = Queue.open_shared("q.wal")?
+        let id = a.enqueue_idempotent("email", "a@example.com", 3, 0, "order-1")?
+        let before = std.sys.Fs.read_text("q.wal")?
+        // Retry from a stale second writer, and again later: same id,
+        // no new record, still one job.
+        assert b.enqueue_idempotent("email", "a@example.com", 3, 5000, "order-1")? == id
+        assert a.enqueue_idempotent("email", "a@example.com", 3, 9000, "order-1")? == id
+        assert std.sys.Fs.read_text("q.wal")? == before
+        a.reload()?
+        assert a.pending_count() == 1
+        assert a.idempotent_job_id("order-1") is .Some(_)
+        assert a.idempotent_job_id("nope") is .None
+        // The key travels with the job and survives reopen; a
+        // different key is a different job.
+        let leased = a.dequeue(0)?
+        assert (leased ?? a.jobs[0].clone()).idempotency_key == "order-1"
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.enqueue_idempotent("email", "a@example.com", 3, 0, "order-1")? == id
+        let other = reopened.enqueue_idempotent("email", "a@example.com", 3, 0, "order-2")?
+        assert other > id
+        assert reopened.pending_count() == 2
+    }
+}
+
+test "idempotency key conflict and invalid keys are rejected" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let id = q.enqueue_idempotent("email", "a@example.com", 3, 0, "k1")?
+        let before = std.sys.Fs.read_text("q.wal")?
+        // Same key, different payload / kind / max_attempts: producer
+        // bug, rejected, nothing written.
+        let conflict_payload = try {
+            q.enqueue_idempotent("email", "b@example.com", 3, 0, "k1")?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        let conflict_kind = try {
+            q.enqueue_idempotent("sms", "a@example.com", 3, 0, "k1")?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        let conflict_attempts = try {
+            q.enqueue_idempotent("email", "a@example.com", 5, 0, "k1")?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        let empty_key = try {
+            q.enqueue_idempotent("email", "a@example.com", 3, 0, "")?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        let big_key = "k"
+        loop {
+            if big_key.len() > MAX_IDEMPOTENCY_KEY_BYTES { break }
+            big_key = "${big_key}${big_key}"
+        }
+        let oversized_key = try {
+            q.enqueue_idempotent("email", "a@example.com", 3, 0, big_key)?; true
+        } catch { std.Malformed{..} => false, _ => ? }
+        assert !conflict_payload && !conflict_kind && !conflict_attempts
+        assert !empty_key && !oversized_key
+        assert std.sys.Fs.read_text("q.wal")? == before
+        assert q.pending_count() == 1
+        assert q.enqueue_idempotent("email", "a@example.com", 3, 0, "k1")? == id
+    }
+}
+
+test "idempotency survives done plus compaction until forgotten" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let id = q.enqueue_idempotent("email", "a@example.com", 3, 0, "order-9")?
+        // A live job's key cannot be forgotten out from under it.
+        assert !q.forget_idempotency_key("order-9")?
+        assert !q.forget_idempotency_key("unknown")?
+        let leased = q.dequeue(0)?
+        assert q.ack(id, (leased ?? q.jobs[0].clone()).lease_token, 0)?
+        // Done but not compacted: retry still deduplicates.
+        assert q.enqueue_idempotent("email", "a@example.com", 3, 0, "order-9")? == id
+        q.compact()?
+        // After compaction the job is gone but its tombstone remains,
+        // across reopen too.
+        let reopened = Queue.open("q.wal")?
+        assert reopened.pending_count() == 0
+        assert reopened.enqueue_idempotent("email", "a@example.com", 3, 0, "order-9")? == id
+        assert reopened.pending_count() == 0
+        // Forgetting the tombstone frees the key for a genuinely new
+        // job, and the forget itself survives reopen.
+        assert reopened.forget_idempotency_key("order-9")?
+        assert !reopened.forget_idempotency_key("order-9")?
+        let fresh = reopened.enqueue_idempotent("email", "a@example.com", 3, 0, "order-9")?
+        assert fresh > id
+        let again = Queue.open("q.wal")?
+        assert again.enqueue_idempotent("email", "a@example.com", 3, 0, "order-9")? == fresh
+        assert again.pending_count() == 1
+    }
+}
+
+test "duplicate idempotency key record in wal is corruption" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue_idempotent("email", "a@example.com", 3, 0, "k1")?
+        let log = std.sys.Fs.read_text("q.wal")?
+        // A second keyed enqueue with the same key could not have
+        // been written by a deduplicating writer: corrupt, quarantined.
+        let dup = record(["E", "2", "email", "a@example.com", "3", "0", "k1"])
+        std.sys.write_text("q.wal", "${log}${dup}")?
+        let refused = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read_text("q.wal.quarantine")? == dup
+        assert Queue.repair_quarantine("q.wal")? == dup.len()
+        let recovered = Queue.open("q.wal")?
+        assert recovered.pending_count() == 1
+        // Forgetting a live job's key in the log is likewise illegal.
+        let clean = std.sys.Fs.read_text("q.wal")?
+        let illegal_forget = record(["G", "k1"])
+        std.sys.write_text("q.wal", "${clean}${illegal_forget}")?
+        let refused_forget = try {
+            let _ = Queue.open("q.wal")?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused_forget
+        assert Queue.repair_quarantine("q.wal")? == illegal_forget.len()
+    }
+}
+
+test "ack and fail of ready and dead jobs are rejected" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 10, 100)?
+        let id = q.enqueue("bad", "x", 1, 0)?
+        let ready_log = std.sys.Fs.read_text("q.wal")?
+        // READY: ack and fail are both illegal, write nothing, and
+        // fail does not consume attempts or schedule a retry.
+        assert !q.ack(id, 1, 0)?
+        assert q.fail(id, 1, 0, "not leased")? is .IllegalTransition
+        assert q.nack(id, 1, 0, "not leased")? is .IllegalTransition
+        assert std.sys.Fs.read_text("q.wal")? == ready_log
+        let leased = q.dequeue(0)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        assert (leased ?? q.jobs[0].clone()).attempts == 1
+        assert q.fail(id, token, 0, "boom")? is .DeadLettered
+        let dead_log = std.sys.Fs.read_text("q.wal")?
+        // DEAD: ack/fail/nack stay rejected, even with the old token.
+        assert !q.ack(id, token, 0)?
+        assert q.fail(id, token, 0, "again")? is .IllegalTransition
+        assert q.nack(id, token, 0, "again")? is .IllegalTransition
+        assert !q.heartbeat(id, token, 0)?
+        assert std.sys.Fs.read_text("q.wal")? == dead_log
+        assert q.dead_letters().len() == 1
+        assert q.dequeue(100000)? is .None
+    }
+}
+
+test "poison job dead-letters after exactly max attempts and stays dead" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 10, 100)?
+        let id = q.enqueue("poison", "x", 3, 0)?
+        let deliveries: u64 = 0
+        let now: u64 = 0
+        loop {
+            let stats = q.work(now, 10, { _job => "always fails" })?
+            deliveries = deliveries + stats.processed
+            if stats.processed == 0 { break }
+            now = now + 1000
+            if deliveries > 10 { break }
+        }
+        // Exactly max_attempts deliveries, never a fourth, however
+        // far time advances; dead state survives reopen+compaction.
+        assert deliveries == 3
+        assert q.dead_letters().len() == 1
+        assert q.dead_letters()[0].id == id
+        assert q.dead_letters()[0].attempts == 3
+        q.compact()?
+        let reopened = Queue.open_with("q.wal", 10, 100)?
+        assert reopened.dequeue(1000000)? is .None
+        assert reopened.dead_letters().len() == 1
+        // Poison by lease expiry instead of fail: each expiry burns
+        // an attempt, and the budget still caps total deliveries.
+        let b = Queue.open_shared("expiry.wal")?
+        let _ = b.enqueue("poison", "y", 2, 0)?
+        assert b.dequeue_with_lease(0, 100)? is .Some(_)
+        assert b.dequeue_with_lease(100, 100)? is .Some(_)
+        assert b.dequeue_with_lease(200, 100)? is .None
+        assert b.dead_letters().len() == 1
+        assert b.dead_letters()[0].attempts == 2
+    }
+}
+
+test "compaction by stale writer preserves leases keys and other jobs" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let b = Queue.open_shared("q.wal")?
+        let keyed = b.enqueue_idempotent("email", "b@example.com", 3, 0, "b-key")?
+        let leased = b.dequeue_with_lease(0, 10000)?
+        let token = (leased ?? b.jobs[0].clone()).lease_token
+        // A has seen none of this; its compaction must refresh under
+        // the lock and snapshot B's leased, keyed job intact.
+        a.compact()?
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.leased_count() == 1
+        assert reopened.dequeue(500)? is .None
+        assert reopened.enqueue_idempotent("email", "b@example.com", 3, 500, "b-key")? == keyed
+        assert reopened.ack(keyed, token, 500)?
+        // And a writer appending after the compaction is not lost by
+        // a second stale compaction.
+        let c = Queue.open_shared("q.wal")?
+        let later = c.enqueue("email", "c@example.com", 3, 500)?
+        a.compact()?
+        let final = Queue.open_shared("q.wal")?
+        assert final.pending_count() == 1
+        let job = final.dequeue(500)?
+        assert (job ?? final.jobs[0].clone()).id == later
+    }
+}
