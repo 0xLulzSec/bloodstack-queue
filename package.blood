@@ -1,0 +1,6 @@
+Package {
+    name: "bloodstack_queue"
+    version: "0.1.0"
+    entry: "bloodstack_queue.main"
+    caps: [.Fs, .Stdio]
+}

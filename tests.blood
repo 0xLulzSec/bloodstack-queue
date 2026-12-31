@@ -1,0 +1,231 @@
+namespace bloodstack_queue
+
+test "enqueue dequeue fifo with payload" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let a = q.enqueue("email", "a@example.com", 3, 0)?
+        let b = q.enqueue("email", "b@example.com", 3, 0)?
+        assert a < b
+        let first = q.dequeue(0)?
+        assert first is .Some(_)
+        assert (first ?? q.jobs[0].clone()).payload == "a@example.com"
+        assert (first ?? q.jobs[0].clone()).attempts == 1
+        let second = q.dequeue(0)?
+        assert (second ?? q.jobs[0].clone()).payload == "b@example.com"
+        assert q.dequeue(0)? is .None
+    }
+}
+
+test "delayed job held until due" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue_at("report", "weekly", 3, 5000)?
+        let _ = q.enqueue("email", "now@example.com", 3, 0)?
+        assert q.due_count(0) == 1
+        let due = q.dequeue(0)?
+        assert (due ?? q.jobs[0].clone()).kind == "email"
+        assert q.dequeue(4999)? is .None
+        let later = q.dequeue(5000)?
+        assert (later ?? q.jobs[0].clone()).kind == "report"
+    }
+}
+
+test "ack completes and is not repeated" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let _ = q.dequeue(0)?
+        assert q.leased_count() == 1
+        assert q.ack(id)?
+        assert q.pending_count() == 0
+        assert !q.ack(id)?
+        assert !q.ack(9999)?
+        assert q.dequeue(0)? is .None
+    }
+}
+
+test "fail retries with exponential backoff" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 100, 10000)?
+        let id = q.enqueue("flaky", "x", 5, 0)?
+        let _ = q.dequeue(0)?
+        assert q.fail(id, 0, "boom")? is .Retrying
+        assert q.dequeue(99)? is .None
+        let again = q.dequeue(100)?
+        assert (again ?? q.jobs[0].clone()).attempts == 2
+        assert (again ?? q.jobs[0].clone()).last_error == "boom"
+        assert q.fail(id, 100, "boom again")? is .Retrying
+        assert q.dequeue(299)? is .None
+        assert q.dequeue(300)? is .Some(_)
+    }
+}
+
+test "backoff doubles and caps" {
+    assert backoff_ms(100, 10000, 1) == 100
+    assert backoff_ms(100, 10000, 2) == 200
+    assert backoff_ms(100, 10000, 3) == 400
+    assert backoff_ms(100, 250, 5) == 250
+    assert backoff_ms(100, 250, 60) == 250
+}
+
+test "dead letter after max attempts, then requeue" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 10, 100)?
+        let id = q.enqueue("bad", "x", 2, 0)?
+        let _ = q.dequeue(0)?
+        assert q.fail(id, 0, "first")? is .Retrying
+        let _ = q.dequeue(10)?
+        assert q.fail(id, 10, "second")? is .DeadLettered
+        assert q.pending_count() == 0
+        let dead = q.dead_letters()
+        assert dead.len() == 1
+        assert dead[0].last_error == "second"
+        assert dead[0].attempts == 2
+        assert q.fail(id, 20, "third")? is .Unknown
+        assert q.requeue_dead(id, 20)?
+        let revived = q.dequeue(20)?
+        assert (revived ?? q.jobs[0].clone()).attempts == 1
+        assert q.dead_letters().len() == 0
+    }
+}
+
+test "state survives reopen and ids are not reused" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let a = q.enqueue("email", "a@example.com", 3, 0)?
+        let b = q.enqueue("email", "b@example.com", 3, 0)?
+        let _ = q.dequeue(0)?
+        assert q.ack(a)?
+        let reopened = Queue.open("q.wal")?
+        assert reopened.pending_count() == 1
+        let c = reopened.enqueue("email", "c@example.com", 3, 0)?
+        assert c > b
+        let first = reopened.dequeue(0)?
+        assert (first ?? reopened.jobs[0].clone()).id == b
+    }
+}
+
+test "crash recovery redelivers unacked lease" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue(0)?
+        assert (leased ?? q.jobs[0].clone()).attempts == 1
+        // Simulate a crash: drop the queue without acking, reopen from WAL.
+        let recovered = Queue.open("q.wal")?
+        assert recovered.leased_count() == 0
+        assert recovered.pending_count() == 1
+        let redelivered = recovered.dequeue(0)?
+        assert (redelivered ?? recovered.jobs[0].clone()).id == id
+        assert (redelivered ?? recovered.jobs[0].clone()).attempts == 2
+        assert recovered.ack(id)?
+        let again = Queue.open("q.wal")?
+        assert again.pending_count() == 0
+    }
+}
+
+test "torn final record is dropped on recovery" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let _ = q.enqueue("email", "b@example.com", 3, 0)?
+        // Simulate a crash mid-append: a partial, unchecksummed record.
+        let log = std.sys.Fs.read_text("q.wal")?
+        std.sys.write_text("q.wal", "${log}E\t3\temail\tpartial")?
+        let recovered = Queue.open("q.wal")?
+        assert recovered.pending_count() == 2
+        // The torn tail is truncated, so new appends stay readable.
+        let c = recovered.enqueue("email", "c@example.com", 3, 0)?
+        let again = Queue.open("q.wal")?
+        assert again.pending_count() == 3
+        assert c == 3
+    }
+}
+
+test "corrupt record stops replay at that point" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        std.sys.write_text("q.wal", "${log}E\t2\temail\tb@example.com\t3\t0\t#1\n")?
+        let recovered = Queue.open("q.wal")?
+        assert recovered.pending_count() == 1
+    }
+}
+
+test "payload escaping round-trips through the log" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let payload = "tab\there\nnewline 100% ünïcode ✓"
+        let _ = q.enqueue("weird\tkind", payload, 3, 0)?
+        let reopened = Queue.open("q.wal")?
+        let job = reopened.dequeue(0)?
+        assert (job ?? reopened.jobs[0].clone()).payload == payload
+        assert (job ?? reopened.jobs[0].clone()).kind == "weird\tkind"
+    }
+}
+
+test "worker loop acks successes and retries failures" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 50, 1000)?
+        let _ = q.enqueue("ok", "1", 3, 0)?
+        let _ = q.enqueue("flaky", "2", 3, 0)?
+        let _ = q.enqueue("ok", "3", 3, 0)?
+        let stats = q.work(0, 10, { job =>
+            if job.kind == "flaky" && job.attempts < 2 { "try again" } else { "" }
+        })?
+        assert stats.processed == 3
+        assert stats.succeeded == 2
+        assert stats.failed == 1
+        assert stats.dead_lettered == 0
+        assert q.pending_count() == 1
+        let retry = q.work(50, 10, { _job => "" })?
+        assert retry.succeeded == 1
+        assert q.pending_count() == 0
+    }
+}
+
+test "worker loop dead-letters exhausted jobs" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 10, 100)?
+        let _ = q.enqueue("bad", "x", 1, 0)?
+        let stats = q.work(0, 10, { _job => "always fails" })?
+        assert stats.processed == 1
+        assert stats.failed == 1
+        assert stats.dead_lettered == 1
+        assert q.dead_letters().len() == 1
+    }
+}
+
+test "compaction preserves live state across reopen" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 10, 100)?
+        let a = q.enqueue("email", "a@example.com", 3, 0)?
+        let b = q.enqueue("bad", "x", 1, 0)?
+        let _ = q.enqueue_at("report", "weekly", 3, 9000)?
+        let _ = q.dequeue(0)?
+        assert q.ack(a)?
+        let _ = q.dequeue(0)?
+        assert q.fail(b, 0, "nope")? is .DeadLettered
+        q.compact()?
+        let reopened = Queue.open_with("q.wal", 10, 100)?
+        assert reopened.pending_count() == 1
+        assert reopened.dead_letters().len() == 1
+        assert reopened.dead_letters()[0].last_error == "nope"
+        assert reopened.dequeue(0)? is .None
+        let delayed = reopened.dequeue(9000)?
+        assert (delayed ?? reopened.jobs[0].clone()).kind == "report"
+        let c = reopened.enqueue("email", "c@example.com", 3, 9000)?
+        assert c == 4
+    }
+}
+
+test "in-memory queue needs no file" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let stats = q.work(0, 10, { _job => "" })?
+        assert stats.succeeded == 1
+        assert q.pending_count() == 0
+    }
+}

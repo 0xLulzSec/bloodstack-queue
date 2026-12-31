@@ -1,0 +1,32 @@
+namespace bloodstack_queue
+
+// Example worker: enqueue three jobs (one delayed, one flaky), drain the
+// due ones, then reopen the queue from its WAL file to show recovery.
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let q = Queue.open_with("bloodstack-queue.wal", 100, 1000)?
+    let now: u64 = 10000
+    let _ = q.enqueue("email", "welcome@example.com", 3, now)?
+    let _ = q.enqueue("resize", "photo-42.png", 3, now)?
+    let _ = q.enqueue_at("report", "weekly", 3, now + 60000)?
+
+    let stats = q.work(now, 10, { job =>
+        if job.kind == "resize" && job.attempts < 2 {
+            "transient failure"
+        } else {
+            ""
+        }
+    })?
+    std.sys.Stdio.write_out("processed=${stats.processed} succeeded=${stats.succeeded} failed=${stats.failed} dead=${stats.dead_lettered}\n")?
+
+    // The flaky job is due again after its 100ms backoff.
+    let retry = q.work(now + 100, 10, { _job => "" })?
+    std.sys.Stdio.write_out("retry processed=${retry.processed} succeeded=${retry.succeeded}\n")?
+
+    // Reopen from disk: acked jobs stay done, the delayed job is still held.
+    let reopened = Queue.open("bloodstack-queue.wal")?
+    std.sys.Stdio.write_out("after reopen: pending=${reopened.pending_count()} due=${reopened.due_count(now + 100)} leased=${reopened.leased_count()} dead=${reopened.dead_letters().len()}\n")?
+    reopened.compact()?
+    let compacted = Queue.open("bloodstack-queue.wal")?
+    std.sys.Stdio.write_out("after compact: pending=${compacted.pending_count()}\n")?
+}
