@@ -155,38 +155,39 @@ test "torn final record is dropped on recovery" {
         let c = recovered.enqueue("email", "c@example.com", 3, 0)?
         let again = Queue.open("q.wal")?
         assert again.pending_count() == 3
-        assert c == 3
+        // Counter guard: the dropped record's id is never reissued,
+        // so recovery leaves a one-id gap instead of reusing 3.
+        assert c == 4
     }
 }
 
-test "corrupt record fails replay explicitly and quarantines" {
+test "checksum damaged tail opens prefix and quarantines" {
     provide { std.sys.MemFs } {
         let q = Queue.open("q.wal")?
         let _ = q.enqueue("email", "a@example.com", 3, 0)?
         let log = std.sys.Fs.read_text("q.wal")?
         let bad = "E\t2\temail\tb@example.com\t3\t0\t#1\n"
         std.sys.write_text("q.wal", "${log}${bad}")?
-        // A complete record with a bad checksum is corruption, not a
-        // torn write: open refuses, the WAL is left untouched, and
-        // the bad suffix is preserved in the quarantine file.
-        let refused = try {
-            let _ = Queue.open("q.wal")?
-            false
-        } catch {
-            std.Malformed { .. } => true
-            _ => ?
-        }
-        assert refused
-        assert std.sys.Fs.read_text("q.wal")? == "${log}${bad}"
-        assert std.sys.Fs.read_text("q.wal.quarantine")? == bad
-        // Explicit operator repair truncates to the valid prefix.
-        assert Queue.repair_quarantine("q.wal")? == bad.len()
-        assert Queue.repair_quarantine("q.wal")? == 0
+        // A complete final record with a bad checksum and nothing
+        // written after it is a torn suffix (sector hole in an
+        // unacknowledged append, indistinguishable from bitrot in
+        // an acknowledged one): open on the valid prefix, quarantine
+        // the exact suffix, and report TornTail -- never silent.
         let recovered = Queue.open("q.wal")?
         assert recovered.pending_count() == 1
-        assert recovered.quarantined_bytes() == 0
+        assert recovered.quarantined_bytes() == bad.len()
+        assert recovered.recovery_report().tail is .TornTail
+        assert recovered.recovery_report().first_bad_offset == log.len()
+        assert std.sys.Fs.read_text("q.wal.quarantine")? == bad
+        // Recovery already truncated + counter-guarded the WAL, so
+        // operator repair has nothing left to do.
+        assert Queue.repair_quarantine("q.wal")? == 0
         let id = recovered.enqueue("email", "b@example.com", 3, 0)?
-        assert id == 2
+        // The dropped record's id (2) is never reissued.
+        assert id == 3
+        let again = Queue.open("q.wal")?
+        assert again.pending_count() == 2
+        assert again.recovery_report().tail is .Clean
     }
 }
 
@@ -388,11 +389,14 @@ test "torn tail is truncated from the file on open" {
         assert recovered.pending_count() == 1
         assert recovered.quarantined_bytes() > 0
         assert std.sys.Fs.exists("q.wal.quarantine")?
-        // The file itself is repaired, not just the in-memory view.
-        assert std.sys.Fs.read_text("q.wal")? == valid
+        // The file itself is repaired, not just the in-memory view:
+        // valid prefix plus the B counter-advance record.
+        let repaired_log = std.sys.Fs.read_text("q.wal")?
+        assert repaired_log.starts_with(valid)
+        assert repaired_log.len() > valid.len()
         let other = Queue.open("q.wal")?
         let id = other.enqueue("email", "b@example.com", 3, 0)?
-        assert id == 2
+        assert id == 3
         let again = Queue.open("q.wal")?
         assert again.pending_count() == 2
     }
@@ -409,9 +413,10 @@ test "torn tail splitting a utf8 character recovers" {
         std.sys.Fs.write("q.wal", torn)?
         let recovered = Queue.open("q.wal")?
         assert recovered.pending_count() == 1
-        assert std.sys.Fs.read("q.wal")?.len() == valid.len()
+        // Torn byte truncated; B counter-advance appended instead.
+        assert std.sys.Fs.read("q.wal")?.len() > valid.len()
         let id = recovered.enqueue("email", "ü@example.com", 3, 0)?
-        assert id == 2
+        assert id == 3
         let again = Queue.open("q.wal")?
         assert again.pending_count() == 2
     }
@@ -439,7 +444,8 @@ test "crash during another writer append is repaired on refresh" {
         assert reported
         assert a.quarantined_bytes() > 0
         let id = a.enqueue("email", "b@example.com", 3, 0)?
-        assert id == 2
+        // Counter guard on refresh too: dropped id 2 is not reissued.
+        assert id == 3
         let reopened = Queue.open("q.wal")?
         assert reopened.pending_count() == 2
         let _ = b
@@ -1477,7 +1483,9 @@ test "snapshot and counter records outside snapshot prefix are corruption" {
         assert refused_n
         assert Queue.repair_quarantine("q.wal")? > 0
         let repaired = Queue.open("q.wal")?
-        assert repaired.enqueue("email", "b@example.com", 3, 0)? == 2
+        // Repair counter-guards past the dropped suffix (+1), but
+        // the forged mid-log N claim of 100 does not jump counters.
+        assert repaired.enqueue("email", "b@example.com", 3, 0)? == 3
     }
 }
 
@@ -1711,14 +1719,21 @@ test "r3 hash chain detects deleted edited and plain appended records" {
         assert q.ack(id, token, 0)?
         let log = std.sys.Fs.read_text("q.wal")?
         let lines = log.split("\n")
-        // Deleting the X record leaves a sequentially valid log
-        // (E, L, A with matching token): only the chain can tell.
+        // Deleting the X record breaks A's chain link. A is the
+        // final record with no successor, so scan-ahead classifies
+        // it as a torn suffix (indistinguishable from a damaged ack
+        // append): the lease survives in the prefix, A is
+        // quarantined, and the counter guard fences the old token
+        // out of any later lease. Deletion is detected as corruption
+        // only when a shaped successor follows the broken link
+        // (edited case below).
         let deleted = "${lines[0]}\n${lines[1]}\n${lines[3]}\n"
         std.sys.write_text("deleted.wal", deleted)?
-        let refused = try {
-            let _ = Queue.open_shared("deleted.wal")?; false
-        } catch { std.Malformed{..} => true, _ => ? }
-        assert refused
+        let prefix = Queue.open_shared("deleted.wal")?
+        assert prefix.recovery_report().tail is .TornTail
+        assert prefix.leased_count() == 1
+        assert std.sys.Fs.read_text("deleted.wal.quarantine")?
+            == "${lines[3]}\n"
         // Editing a payload and recomputing its plain CRC breaks
         // the chain link the next record carries.
         let edited = "${record(["E", "1", "email", "evil@example.com", "3", "0"])}${lines[1]}\n${lines[2]}\n${lines[3]}\n"
@@ -2196,5 +2211,499 @@ test "audit fail after clock jump and rollback is not stale" {
         // rewound past: not due at the presented time.
         let due = q.dequeue(2000)?
         assert due is .None || (due ?? q.jobs[0].clone()).id != id
+    }
+}
+
+test "differential acked lease tail damage fences stale holder" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue(0)?
+        let old_token = (leased ?? q.jobs[0].clone()).lease_token
+        // Bitrot in the acknowledged L record (final line): flip a
+        // deadline digit so the checksum no longer validates.
+        let log = std.sys.Fs.read_text("q.wal")?
+        let damaged = "${log[0..log.len() - 12]}9${log[log.len() - 11..log.len()]}"
+        std.sys.write_text("q.wal", damaged)?
+        // Scan-ahead: opens on the prefix, lease record quarantined,
+        // job ready again (at-least-once), report says TornTail.
+        let recovered = Queue.open_shared("q.wal")?
+        assert recovered.recovery_report().tail is .TornTail
+        assert recovered.pending_count() == 1
+        assert recovered.leased_count() == 0
+        assert recovered.quarantined_bytes() > 0
+        // Negative: the stale holder's token is never reissued, so
+        // it cannot settle the next lease by ack, fail or extend.
+        let reletsed = recovered.dequeue(0)?
+        let new_token = (reletsed ?? recovered.jobs[0].clone()).lease_token
+        assert new_token > old_token
+        assert !recovered.ack(id, old_token, 0)?
+        assert recovered.fail(id, old_token, 0, "stale")? is .StaleLease
+        assert !recovered.extend_lease(id, old_token, 0, 1000)?
+        // Exactly one settle: the new holder's.
+        assert recovered.ack(id, new_token, 0)?
+        assert !recovered.ack(id, new_token, 0)?
+        let again = Queue.open_shared("q.wal")?
+        assert again.pending_count() == 0
+        assert again.recovery_report().tail is .Clean
+    }
+}
+
+test "differential acked idempotent enqueue tail damage id not reused" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue_idempotent("email", "a@example.com", 3, 0, "k1")?
+        let log = std.sys.Fs.read_text("q.wal")?
+        let damaged = "${log[0..log.len() - 12]}9${log[log.len() - 11..log.len()]}"
+        std.sys.write_text("q.wal", damaged)?
+        let recovered = Queue.open_shared("q.wal")?
+        assert recovered.recovery_report().tail is .TornTail
+        assert recovered.pending_count() == 0
+        // Producer retry recovers the job under a fresh id: the
+        // acknowledged id is never reissued to a different write.
+        let retry = recovered.enqueue_idempotent(
+            "email", "a@example.com", 3, 0, "k1")?
+        assert retry > id
+        assert recovered.pending_count() == 1
+        // And the retry itself is idempotent from here on.
+        assert recovered.enqueue_idempotent(
+            "email", "a@example.com", 3, 0, "k1")? == retry
+    }
+}
+
+test "differential middle damage and downgrade tail stay corrupt" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let _ = q.enqueue("email", "b@example.com", 3, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        let lines = log.split("\n")
+        // Damage the first record; the shaped successor proves it is
+        // middle, not tail: corrupt, WAL untouched.
+        let middle = "E\t1\temail\ta@example.com\t3\t0\t#c1\n${lines[1]}\n"
+        std.sys.write_text("middle.wal", middle)?
+        let refused = try {
+            let _ = Queue.open_shared("middle.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read_text("middle.wal")? == middle
+        // Destroyed newline merging the last two records: embedded
+        // successor pattern, corrupt -- never drop two records.
+        let merged = "${lines[0]}X${lines[1]}\n"
+        std.sys.write_text("merged.wal", merged)?
+        let refused_merged = try {
+            let _ = Queue.open_shared("merged.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_merged
+        assert std.sys.Fs.read_text("merged.wal")? == merged
+        // Checksum-valid but illegal tail (id gap): corrupt.
+        let illegal = "${lines[0]}\n${record(["E", "99", "email", "z@example.com", "3", "0"])}"
+        std.sys.write_text("illegal.wal", illegal)?
+        let refused_illegal = try {
+            let _ = Queue.open_shared("illegal.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_illegal
+        // Plain-CRC downgrade tail after chained records: corrupt,
+        // even though it is the final record with no successor.
+        let downgrade = "${log}${record(["E", "3", "email", "c@example.com", "3", "0"])}"
+        std.sys.write_text("downgrade.wal", downgrade)?
+        let refused_down = try {
+            let _ = Queue.open_shared("downgrade.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_down
+        assert std.sys.Fs.read_text("downgrade.wal")? == downgrade
+        // Blank-line tail: no writer emits it, corrupt.
+        std.sys.write_text("blank.wal", "${log}\n")?
+        let refused_blank = try {
+            let _ = Queue.open_shared("blank.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_blank
+    }
+}
+
+test "differential refresh damaged tail truncates once corrupt repeats" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let _ = a.enqueue("email", "a@example.com", 3, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        // Another writer's complete but checksum-damaged append.
+        std.sys.write_text("q.wal",
+            "${log}E\t2\temail\tb@example.com\t3\t0\t#c1\n")?
+        // First operation reports Malformed (quarantine + truncate +
+        // counter guard); the retry proceeds on the prefix and the
+        // dropped id is not reissued.
+        let reported = try {
+            let _ = a.enqueue("email", "c@example.com", 3, 0)?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert reported
+        assert a.recovery_report().tail is .TornTail
+        let id = a.enqueue("email", "c@example.com", 3, 0)?
+        assert id == 3
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 2
+        assert reopened.recovery_report().tail is .Clean
+        // Middle damage on refresh keeps failing until repair, and
+        // repair counters step past the whole dropped suffix.
+        let clean = std.sys.Fs.read_text("q.wal")?
+        let bad_middle = "E\t9\temail\tx@example.com\t3\t0\t#c1\n"
+        let successor = record(["E", "10", "email", "y@example.com", "3", "0"])
+        std.sys.write_text("q.wal", "${clean}${bad_middle}${successor}")?
+        let first = try {
+            let _ = a.enqueue("email", "d@example.com", 3, 0)?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert first
+        let second = try {
+            let _ = a.enqueue("email", "d@example.com", 3, 0)?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert second
+        assert a.recovery_report().tail is .Corrupt
+        assert Queue.repair_quarantine("q.wal")? > 0
+        let repaired = Queue.open_shared("q.wal")?
+        assert repaired.pending_count() == 2
+        let next = repaired.enqueue("email", "d@example.com", 3, 0)?
+        assert next > 3
+    }
+}
+
+test "differential repair dropped suffix counters past ids and tokens" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue(0)?
+        let old_token = (leased ?? q.jobs[0].clone()).lease_token
+        let log = std.sys.Fs.read_text("q.wal")?
+        let lines = log.split("\n")
+        // Corrupt the E record; the shaped L successor makes it
+        // middle corruption, so open refuses and repair drops both.
+        let damaged = "E\t1\temail\ta@example.com\t3\t0\t#c1\n${lines[1]}\n"
+        std.sys.write_text("q.wal", damaged)?
+        let refused = try {
+            let _ = Queue.open_shared("q.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused
+        assert Queue.repair_quarantine("q.wal")? == damaged.len()
+        assert Queue.repair_quarantine("q.wal")? == 0
+        let recovered = Queue.open_shared("q.wal")?
+        assert recovered.pending_count() == 0
+        // Neither the dropped id nor the dropped token is reissued.
+        let next_id = recovered.enqueue("email", "b@example.com", 3, 0)?
+        assert next_id > id
+        let reletsed = recovered.dequeue(0)?
+        assert (reletsed ?? recovered.jobs[0].clone()).lease_token
+            > old_token
+        assert !recovered.ack(next_id, old_token, 0)?
+    }
+}
+
+test "differential forged counter advance record is corruption" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        // Plain-CRC B after chained records: forged, corrupt.
+        std.sys.write_text("plain.wal", "${log}${record(["B", "1", "1"])}")?
+        let refused_plain = try {
+            let _ = Queue.open_shared("plain.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_plain
+        // Chained B stepping more than one: corrupt, counters cannot
+        // be skipped arbitrarily by an appended record.
+        let first = parse_record(log.split("\n")[0], 0, 0)
+        let prev = match first {
+            .Some((_, crc, _)) => crc,
+            .None => 0,
+        }
+        let (skip, _) = chained_record(["B", "5", "5"], prev)
+        std.sys.write_text("skip.wal", "${log}${skip}")?
+        let refused_skip = try {
+            let _ = Queue.open_shared("skip.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_skip
+        assert std.sys.Fs.read_text("skip.wal")? == "${log}${skip}"
+    }
+}
+
+test "second quarantine archives first generation instead of overwriting" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        std.sys.write_text("q.wal", "${log}E\t2\temail\tfirst-torn")?
+        let recovered = Queue.open("q.wal")?
+        assert std.sys.Fs.read_text("q.wal.quarantine")?
+            == "E\t2\temail\tfirst-torn"
+        // A second, different torn tail must not destroy the first
+        // incident's evidence.
+        let log2 = std.sys.Fs.read_text("q.wal")?
+        std.sys.write_text("q.wal", "${log2}E\t9\temail\tsecond-torn")?
+        let recovered2 = Queue.open("q.wal")?
+        assert recovered2.quarantined_bytes() > 0
+        assert std.sys.Fs.read_text("q.wal.quarantine")?
+            == "E\t9\temail\tsecond-torn"
+        assert std.sys.Fs.read_text("q.wal.quarantine.1")?
+            == "E\t2\temail\tfirst-torn"
+    }
+}
+
+test "differential repair advance is atomic and stale holder fenced" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let _ = q.enqueue("email", "b@example.com", 3, 0)?
+        let c_id = q.enqueue("email", "c@example.com", 3, 0)?
+        let _ = q.dequeue(0)?
+        let _ = q.dequeue(0)?
+        let c_lease = q.dequeue(0)?
+        let ct = (c_lease ?? q.jobs[0].clone()).lease_token
+        let log = std.sys.Fs.read_text("q.wal")?
+        let lines = log.split("\n")
+        // Damage E2 (middle): repair drops E2..L3, prefix E1 only,
+        // counter targets id4/token4 need three B records, written
+        // in the same atomic replacement as the truncation. A crash
+        // before the rename leaves this damaged WAL intact, so the
+        // repair below is also the rerun-after-crash path: it must
+        // recompute the full advance, never a partial one.
+        let damaged = "${lines[0]}\nE\t2\temail\tb@example.com\t3\t0\t#c1\n${lines[2]}\n${lines[3]}\n${lines[4]}\n${lines[5]}\n"
+        std.sys.write_text("q.wal", damaged)?
+        assert Queue.repair_quarantine("q.wal")? > 0
+        assert Queue.repair_quarantine("q.wal")? == 0
+        let recovered = Queue.open_shared("q.wal")?
+        assert recovered.recovery_report().tail is .Clean
+        assert recovered.pending_count() == 1
+        // Negative: neither the dropped id nor the dropped token is
+        // reissued, so the stale c holder cannot settle a new job.
+        let d_id = recovered.enqueue("email", "d@example.com", 3, 0)?
+        assert d_id > c_id
+        let _ = recovered.dequeue(0)?
+        let d_lease = recovered.dequeue(0)?
+        let dt = (d_lease ?? recovered.jobs[0].clone()).lease_token
+        assert dt > ct
+        assert !recovered.ack(c_id, ct, 0)?
+        assert recovered.ack(d_id, dt, 0)?
+    }
+}
+
+test "differential damaged S tail claim cannot amplify counter advance" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        // S-shaped damaged tail after an operational prefix claiming
+        // id 200000: snapshot records only sit at the file start, so
+        // the claim is bounded by record count instead of writing
+        // ~200k B records.
+        std.sys.write_text("q.wal",
+            "${log}S\t200000\temail\tx\t3\t0\t0\t0\t0\t9\t0\t\t#c1\n")?
+        let recovered = Queue.open_shared("q.wal")?
+        assert recovered.recovery_report().tail is .TornTail
+        assert std.sys.Fs.read_text("q.wal")?.len() < log.len() + 200
+        let next_id = recovered.enqueue("email", "b@example.com", 3, 0)?
+        assert next_id > 1
+        assert next_id < 10
+    }
+}
+
+test "differential repair of damaged B sequence keeps full advance" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        let first = parse_record(log.split("\n")[0], 0, 0)
+        let prev = match first { .Some((_, crc, _)) => crc, .None => 0 }
+        let (b1, crc1) = chained_record(["B", "1", "1"], prev)
+        let (b2, _) = chained_record(["B", "1", "1"], crc1)
+        let _ = b1
+        // Damage b1's checksum; b2's shaped successor makes the B
+        // sequence corrupt. Repair must sum the dropped B steps:
+        // counters had advanced to id4/token3, and repair must not
+        // lose a step and reissue id3/token2.
+        std.sys.write_text("q.wal", "${log}B\t1\t1\t#c1\n${b2}")?
+        let refused = try {
+            let _ = Queue.open_shared("q.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused
+        assert Queue.repair_quarantine("q.wal")? > 0
+        let recovered = Queue.open_shared("q.wal")?
+        let next_id = recovered.enqueue("email", "b@example.com", 3, 0)?
+        assert next_id == 4
+        let _ = recovered.dequeue(0)?
+        let lease = recovered.dequeue(0)?
+        let lt = (lease ?? recovered.jobs[0].clone()).lease_token
+        assert lt == 4
+    }
+}
+
+test "differential counter advance cap fails closed wal untouched" {
+    provide { std.sys.MemFs } {
+        // Whole-file snapshot whose header claims counters past
+        // MAX_COUNTER_ADVANCE_STEPS, with a damaged S record:
+        // repair must refuse before writing, not amplify the claim
+        // into millions of B records.
+        let (head, _) = chained_record(
+            ["N", "5000000", "5000000", "1"], 0)
+        let damaged = "${head}S\t1\temail\tx\t3\t0\t0\t0\t0\t0\t0\t\t#c1\n"
+        std.sys.write_text("q.wal", damaged)?
+        let refused = try {
+            let _ = Queue.repair_quarantine("q.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read_text("q.wal")? == damaged
+        assert std.sys.Fs.read_text("q.wal.quarantine")?.len() > 0
+    }
+}
+
+test "differential snapshot idem id collision and duplicate lease token are corruption" {
+    provide { std.sys.MemFs } {
+        // K tombstone before the S record for the same job id: the
+        // two would coexist, and the next compaction would drop the
+        // tombstone (its job is live, not done), losing the key so a
+        // producer retry duplicates the job. Replay must refuse.
+        let (head, c1) = chained_record(["N", "3", "3", "2"], 0)
+        let kf: Vec<str> = ["K", "1", "key-a", "email", "a@example.com", "3"]
+        let (kline, c2) = chained_record(kf, c1)
+        let sf: Vec<str> = ["S", "1", "email", "live@example.com", "0",
+            "3", "0", "", "0", "0", "0", ""]
+        let (sline, c3) = chained_record(sf, c2)
+        let body = "${std.text.join(kf, "\t")}\n${std.text.join(sf, "\t")}\n"
+        let (trailer, _) = chained_record(
+            ["T", "1", "1", "3", "3", "${crc32c(body)}"], c3)
+        std.sys.write_text("ks.wal", "${head}${kline}${sline}${trailer}")?
+        let refused_ks = try {
+            let _ = Queue.open_shared("ks.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_ks
+        // Two K tombstones for one job id: ambiguous fingerprint.
+        let (head2, d1) = chained_record(["N", "3", "3", "2"], 0)
+        let kf2: Vec<str> = ["K", "1", "key-b", "email", "b@example.com", "3"]
+        let (k2line, d2) = chained_record(kf2, d1)
+        let (k1line, d3) = chained_record(kf, d2)
+        let body2 = "${std.text.join(kf2, "\t")}\n${std.text.join(kf, "\t")}\n"
+        let (trailer2, _) = chained_record(
+            ["T", "0", "2", "3", "3", "${crc32c(body2)}"], d3)
+        std.sys.write_text("kk.wal", "${head2}${k2line}${k1line}${trailer2}")?
+        let refused_kk = try {
+            let _ = Queue.open_shared("kk.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_kk
+        // Two snapshot leases under one fencing token: one holder
+        // could settle the other's job.
+        let (head3, e1) = chained_record(["N", "3", "3", "2"], 0)
+        let sf1: Vec<str> = ["S", "1", "email", "a@example.com", "1",
+            "3", "0", "", "1", "1", "30000", ""]
+        let (s1line, e2) = chained_record(sf1, e1)
+        let sf2: Vec<str> = ["S", "2", "email", "b@example.com", "1",
+            "3", "0", "", "1", "1", "30000", ""]
+        let (s2line, e3) = chained_record(sf2, e2)
+        let body3 = "${std.text.join(sf1, "\t")}\n${std.text.join(sf2, "\t")}\n"
+        let (trailer3, _) = chained_record(
+            ["T", "2", "0", "3", "3", "${crc32c(body3)}"], e3)
+        std.sys.write_text("ss.wal", "${head3}${s1line}${s2line}${trailer3}")?
+        let refused_ss = try {
+            let _ = Queue.open_shared("ss.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused_ss
+        // Control: distinct ids, distinct tokens, key on the live
+        // job plus a tombstone for a dropped job still opens and
+        // survives compaction with both keys retained.
+        let q = Queue.open_shared("ok.wal")?
+        let done_id = q.enqueue_idempotent("email", "done@example.com", 3, 0, "key-done")?
+        let live_id = q.enqueue_idempotent("email", "live@example.com", 3, 0, "key-live")?
+        let lease = q.dequeue(0)?
+        assert q.ack(done_id, (lease ?? q.jobs[0].clone()).lease_token, 0)?
+        q.compact()?
+        let reopened = Queue.open_shared("ok.wal")?
+        assert reopened.enqueue_idempotent("email", "done@example.com", 3, 0, "key-done")? == done_id
+        assert reopened.enqueue_idempotent("email", "live@example.com", 3, 0, "key-live")? == live_id
+        assert reopened.pending_count() == 1
+    }
+}
+
+test "differential idempotent retry schedule stands at end of time" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue_at_idempotent("email", "a@example.com", 3, 100, "key-a")?
+        let before = std.sys.Fs.read_text("q.wal")?
+        // A retry writes nothing and the first schedule stands, so
+        // a retry stamped at u64::MAX still returns the original id
+        // instead of failing validation of a field it never uses.
+        assert q.enqueue_at_idempotent("email", "a@example.com", 3, std.u64.MAX, "key-a")? == id
+        assert std.sys.Fs.read_text("q.wal")? == before
+        // A conflicting reuse is still refused, and a genuinely new
+        // job at u64::MAX is still refused.
+        let conflict = try {
+            q.enqueue_at_idempotent("email", "other@example.com", 3, std.u64.MAX, "key-a")?
+        } catch { std.Malformed { .. } => 0, _ => ? }
+        assert conflict == 0
+        let fresh = try {
+            q.enqueue_at_idempotent("email", "b@example.com", 3, std.u64.MAX, "key-b")?
+        } catch { std.Malformed { .. } => 0, _ => ? }
+        assert fresh == 0
+        assert std.sys.Fs.read_text("q.wal")? == before
+    }
+}
+
+test "differential work counts exhausted poison dead lettered" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let poison = q.enqueue("bad", "x", 1, 0)?
+        let good = q.enqueue("email", "a@example.com", 3, 0)?
+        let lease = q.dequeue_with_lease(0, 1000)?
+        assert (lease ?? q.jobs[0].clone()).id == poison
+        // At the deadline the poison lease is exhausted: work()
+        // dead-letters it before redelivery (no handler runs) and
+        // must say so in Stats, then still process the good job.
+        let stats = q.work(1000, 10, { job => "" })?
+        assert stats.processed == 1
+        assert stats.succeeded == 1
+        assert stats.failed == 0
+        assert stats.dead_lettered == 1
+        assert q.dead_letters().len() == 1
+        assert q.dead_letters()[0].id == poison
+        assert good != poison
+    }
+}
+
+test "differential descending snapshot ids are corruption and settle finds by index" {
+    provide { std.sys.MemFs } {
+        // S ids 2 then 1 with valid CRCs and trailer: compaction
+        // never writes this; jobs must stay id-sorted for the
+        // binary-search find/mutate, so replay refuses it.
+        let s2 = record(["S", "2", "email", "b@example.com", "0", "3",
+            "0", "", "0", "0", "0", ""])
+        let s1 = record(["S", "1", "email", "a@example.com", "0", "3",
+            "0", "", "0", "0", "0", ""])
+        let body = "S\t2\temail\tb@example.com\t0\t3\t0\t\t0\t0\t0\t\nS\t1\temail\ta@example.com\t0\t3\t0\t\t0\t0\t0\t\n"
+        let head = record(["N", "3", "1", "2"])
+        let trailer = record(["T", "2", "0", "3", "1", "${crc32c(body)}"])
+        std.sys.write_text("desc.wal", "${head}${s2}${s1}${trailer}")?
+        let refused = try {
+            let _ = Queue.open_shared("desc.wal")?; false
+        } catch { std.Malformed { .. } => true, _ => ? }
+        assert refused
+        // Control: many jobs, settle from the tail backwards and
+        // after a purge gap; index find must hit exactly each job.
+        let q = Queue.open("many.wal")?
+        let i: u64 = 0
+        loop {
+            if i >= 200 { break }
+            let _ = q.enqueue("k", "p${i}", 3, 0)?
+            i = i + 1
+        }
+        let leased = Vec.new<Job>()
+        loop {
+            let job = q.dequeue(0)?
+            if job is .None { break }
+            leased.push((job ?? q.jobs[0].clone()).clone())
+        }
+        assert leased.len() == 200
+        let j: u64 = 200
+        loop {
+            if j == 0 { break }
+            j = j - 1
+            assert q.ack(leased[j].id, leased[j].lease_token, 0)?
+        }
+        assert q.pending_count() == 0
+        let reopened = Queue.open("many.wal")?
+        assert reopened.pending_count() == 0
     }
 }

@@ -627,16 +627,36 @@ test "amqp field table ecosystem types round trip" {
 }
 
 test "audit kafka i32 array count overflow refused" {
-    // Replica-node count of 2^62+1: (count-1)*4 wraps u64 to 0, so
-    // a multiply-based remaining-bytes check would pass and the
-    // decoder would loop on a hostile count. Must fail closed.
-    let body = unhex("0000000001000000000200000002740002000000000000000000000000")
+    // Fixture aligned to reach the replica-node count: throttle 0,
+    // 0 brokers, null cluster, controller 0, 1 topic (error 0, name
+    // "t", not internal), 1 partition (error/index/leader/epoch 0),
+    // then the hostile count. A misaligned fixture is refused at
+    // topic_count before kafka_i32_array runs and proves nothing.
+    // (count-1)*4 overflows u64 at count 2^62+1; under Blood's
+    // default checked arithmetic the old multiply check trapped
+    // (peer-controlled crash) instead of failing Malformed.
+    let prefix = "00000000010000000000020000027400020000000000000000000000000000"
+    let counts: Vec<u64> = [0, 4611686018427387904, 4611686018427387905,
+                  std.u64.MAX]
+    for count in counts {
+        let body = unhex(prefix)
+        for b in w_uvarint(count) { body.push(b) }
+        let accepted = try {
+            kafka_decode_metadata_response_v9_body(body)?
+            true
+        } catch { std.Malformed{..} => false }
+        assert !accepted
+    }
+    // Same hostile count one array later (isr_nodes, after an empty
+    // replica array): every i32-array position fails closed.
+    let body = unhex(prefix)
+    body.push(1)
     for b in w_uvarint(4611686018427387905) { body.push(b) }
-    let refused = try {
+    let accepted_isr = try {
         kafka_decode_metadata_response_v9_body(body)?
         true
     } catch { std.Malformed{..} => false }
-    assert !refused
+    assert !accepted_isr
 }
 
 test "audit amqp sasl plain nul injection refused" {
@@ -667,4 +687,144 @@ test "audit amqp sasl plain nul injection refused" {
         true
     } catch { std.Malformed{..} => false }
     assert ok
+}
+
+test "audit amqp sasl decode mirrors encode plain shape" {
+    // Differential: a crafted PLAIN response smuggled past the
+    // encoder under a same-length mechanism name, patched to PLAIN
+    // on the wire, must be refused by the decoder too -- decode
+    // never accepts a start-ok encode would not produce.
+    for response in [
+        amqp_plain_response("a\u{0}b", "guest"),
+        amqp_plain_response("guest", "g\u{0}uest"),
+        amqp_plain_response("", "guest"),
+        "authz\u{0}guest\u{0}guest",
+        "guest\u{0}guest",
+        "",
+    ] {
+        let frame = amqp_encode_connection_start_ok(AmqpConnectionStartOk {
+            client_properties: [],
+            mechanism: "PLAIX",
+            response: response.clone(),
+            locale: "en_US",
+        })?
+        let i: u64 = 0
+        loop {
+            if i + 5 > frame.len() { break }
+            if frame[i] == 80 && frame[i + 1] == 76 && frame[i + 2] == 65
+                && frame[i + 3] == 73 && frame[i + 4] == 88 {
+                frame[i + 4] = 78
+                break
+            }
+            i = i + 1
+        }
+        let accepted = try {
+            let decoded = amqp_decode_frame(frame, 131072)?
+            let method = amqp_decode_method(decoded.frame)?
+            amqp_decode_connection_start_ok(method)?
+            true
+        } catch { std.Malformed{..} => false }
+        assert !accepted
+    }
+    // Controls: valid PLAIN and empty password still round-trip.
+    for response in [amqp_plain_response("guest", "guest"),
+                     amqp_plain_response("guest", "")] {
+        let frame = amqp_encode_connection_start_ok(AmqpConnectionStartOk {
+            client_properties: [],
+            mechanism: "PLAIN",
+            response: response.clone(),
+            locale: "en_US",
+        })?
+        let decoded = amqp_decode_frame(frame, 131072)?
+        let back = amqp_decode_connection_start_ok(
+            amqp_decode_method(decoded.frame)?)?
+        assert back.mechanism == "PLAIN"
+        assert back.response == response
+    }
+}
+
+test "audit amqp sasl mechanism name syntax refused both directions" {
+    // RFC 4422 mechanism names: 1-20 chars of A-Z, 0-9, '-', '_'.
+    for mechanism in ["", "plain", "PLAIN X", "PLAIN\u{0}X",
+                      "ABCDEFGHIJKLMNOPQRSTU", "PLAIN!", " PLAIN"] {
+        let encoded = try {
+            amqp_encode_connection_start_ok(AmqpConnectionStartOk {
+                client_properties: [],
+                mechanism: mechanism.clone(),
+                response: amqp_plain_response("guest", "guest"),
+                locale: "en_US",
+            })?
+            true
+        } catch { std.Malformed{..} => false }
+        assert !encoded
+    }
+    for mechanism in ["PLAIN", "AMQPLAIN", "EXTERNAL", "X-OAUTH2",
+                      "SCRAM-SHA-256"] {
+        let response = if mechanism == "PLAIN" {
+            amqp_plain_response("guest", "guest")
+        } else { "opaque" }
+        let frame = amqp_encode_connection_start_ok(AmqpConnectionStartOk {
+            client_properties: [],
+            mechanism: mechanism.clone(),
+            response: response,
+            locale: "en_US",
+        })?
+        let decoded = amqp_decode_frame(frame, 131072)?
+        let back = amqp_decode_connection_start_ok(
+            amqp_decode_method(decoded.frame)?)?
+        assert back.mechanism == mechanism
+    }
+}
+
+test "differential kafka negative api and amqp ack tag zero refused" {
+    // Encoder mirrors decoder: negative api key/version never emit.
+    for header in [
+        KafkaRequestHeader { api_key: 0 - 1, api_version: 9,
+            correlation_id: 0, client_id: .None, flexible: true },
+        KafkaRequestHeader { api_key: 3, api_version: 0 - 1,
+            correlation_id: 0, client_id: .None, flexible: true },
+    ] {
+        let encoded = try {
+            kafka_encode_request_frame(header, [])?; true
+        } catch { std.Malformed { .. } => false }
+        assert !encoded
+    }
+    // Tag 0 is "all outstanding" only with multiple=true; a single
+    // ack/nack of tag 0 and any reject of tag 0 are refused in both
+    // directions instead of earning a broker channel error.
+    let ack0 = try {
+        amqp_encode_basic_ack(1, AmqpBasicAck {
+            delivery_tag: 0, multiple: false })?; true
+    } catch { std.Malformed { .. } => false }
+    assert !ack0
+    let nack0 = try {
+        amqp_encode_basic_nack(1, AmqpBasicNack {
+            delivery_tag: 0, multiple: false, requeue: true })?; true
+    } catch { std.Malformed { .. } => false }
+    assert !nack0
+    let reject0 = try {
+        amqp_encode_basic_reject(1, AmqpBasicReject {
+            delivery_tag: 0, requeue: true })?; true
+    } catch { std.Malformed { .. } => false }
+    assert !reject0
+    // Controls: ack-all / nack-all with tag 0 still encode.
+    assert amqp_encode_basic_ack(1, AmqpBasicAck {
+        delivery_tag: 0, multiple: true })?.len() > 0
+    assert amqp_encode_basic_nack(1, AmqpBasicNack {
+        delivery_tag: 0, multiple: true, requeue: false })?.len() > 0
+    // Crafted wire forms are refused on decode too.
+    let ack_args = w_cat(w_u64(0), amqp_bits([false])?)
+    let ack_frame = amqp_encode_method_frame(1, AMQP_CLASS_BASIC, 80, ack_args)?
+    let ack_decoded = try {
+        amqp_decode_basic_ack(amqp_decode_method(
+            amqp_decode_frame(ack_frame, 131072)?.frame)?)?; true
+    } catch { std.Malformed { .. } => false }
+    assert !ack_decoded
+    let reject_args = w_cat(w_u64(0), amqp_bits([true])?)
+    let reject_frame = amqp_encode_method_frame(1, AMQP_CLASS_BASIC, 90, reject_args)?
+    let reject_decoded = try {
+        amqp_decode_basic_reject(amqp_decode_method(
+            amqp_decode_frame(reject_frame, 131072)?.frame)?)?; true
+    } catch { std.Malformed { .. } => false }
+    assert !reject_decoded
 }

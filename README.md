@@ -7,13 +7,17 @@ dependencies — persistence is an append-only write-ahead log (WAL)
 file written through the standard filesystem layer, flushed to stable
 storage after every record by default.
 
-It also carries byte-level wire codecs for two broker protocols —
-**AMQP 0-9-1** and **Kafka** — plus blocking TCP clients built on them:
-an AMQP client that handshakes, publishes and consumes, and a Kafka
-client that tracks correlation ids and reads cluster metadata. See
-[Clients](#clients-amqp-and-kafka) and
-[Wire codecs](#wire-codecs-amqp-0-9-1-and-kafka) for exactly what they do
-and do not cover.
+It also carries **experimental** byte-level wire codecs for two
+broker protocols — **AMQP 0-9-1** and **Kafka** — at label **L0**
+(whole-frame encode/decode with classified truncated/corrupt
+errors; no streaming assembler yet), plus experimental blocking
+TCP client code built on them. Neither is a supported broker
+client, there is no WAL-to-broker bridge in this package, and
+neither is in scope for the first tagged release. The client code
+is exercised only against scripted fake brokers over loopback TCP
+(see Development), not against a real RabbitMQ or Kafka broker.
+See the experimental codec and client sections below for exactly
+what they do and do not cover.
 
 Delivery is **at-least-once**: a job leased but never acked becomes
 ready again after its lease deadline or on sole-owner recovery, so
@@ -22,7 +26,11 @@ effects idempotent where that matters.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.4.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development
+version 0.4.0), so there is no pinned install to copy today.
+Clone the repository next to your project and vendor it as a
+path dependency in `package.blood`, recording the commit SHA
+you vendored:
 
 ```blood
 Dep { name: "bloodstack_queue", source: .Path { path: "../bloodstack-queue" }, caps: [] }
@@ -94,7 +102,7 @@ if leased is .Some(job) {
 | `Queue.open_exclusive(path) -> ExclusiveQueue` | Single-owner mode: hold the WAL file lock for the value's whole lifetime. `ExclusiveQueue.close(move owner)` releases it and returns the plain `Queue`. Same job operations as `Queue`. |
 | `Queue.open_with_options(path, options)` / `Queue.open_exclusive_with_options(path, options)` | All knobs at once (`QueueOptions` from `queue_options()`: backoff, `durable`, `recover_leases`, `lease_timeout_ms`). |
 | `Queue.open_durable(path)` / `Queue.open_with_durable(path, base_ms, max_ms)` | Compatibility aliases: flushing every record is now the default everywhere. |
-| `Queue.repair_quarantine(path) -> u64` | Operator repair after a corrupt replay: quarantine the invalid suffix, truncate the WAL to its valid prefix, return the quarantined byte count. |
+| `Queue.repair_quarantine(path) -> u64` | Operator repair after a corrupt replay: quarantine the invalid suffix, atomically replace the WAL with its valid prefix plus `B` counter-advance records (dropped ids/tokens are never reissued), return the quarantined byte count. A suffix claiming counters more than `MAX_COUNTER_ADVANCE_STEPS` ahead fails with `std.Malformed`, WAL untouched. |
 | `q.reload()` | Refresh this instance's snapshot from the WAL, picking up other writers' changes. |
 | `q.recover_expired_leases(now_ms) -> u64` | Release leases past their deadline back to ready; returns how many. Live leases are never touched. `q.recover_leases(now_ms)` is the previous name with the same expired-only meaning. |
 | `q.enqueue(kind, payload, max_attempts, now_ms) -> u64` | Enqueue a job due now; returns its id. Empty kind, kind over `MAX_JOB_KIND_BYTES` (1024), payload over `MAX_JOB_PAYLOAD_BYTES` (1048576), `max_attempts` of 0 or over `MAX_JOB_ATTEMPTS` (1000) is rejected with `std.Malformed` and writes nothing. |
@@ -118,7 +126,7 @@ if leased is .Some(job) {
 | `q.recovery_report() -> RecoveryReport` | Most recent replay: records applied, valid prefix bytes, quarantined bytes, tail (`Clean`/`TornTail`/`Corrupt`), first bad offset, leases recovered at open. |
 | `q.compact()` | Atomically replace the WAL with a snapshot of live jobs plus the id and token counters. |
 | `backoff_ms(base, max, attempt) -> u64` | The retry delay for a 1-based attempt: base, 2×base, 4×base, … capped. |
-| `quarantine_path(path) -> str` | Where torn/corrupt WAL suffixes are preserved: `<path>.quarantine`. |
+| `quarantine_path(path) -> str` | Where torn/corrupt WAL suffixes are preserved: `<path>.quarantine` (a previous, different copy is archived to `<path>.quarantine.<n>`, never overwritten). |
 
 A `Job` carries `id`, `kind`, `payload`, `attempts`, `max_attempts`,
 `run_at_ms`, `last_error`, `lease_token`, `lease_deadline_ms` and
@@ -182,7 +190,9 @@ schedule retries or burn attempts. Stored `last_error` is capped at
 `MAX_JOB_ERROR_BYTES` (4096) with a truncation marker, and an empty
 fail error is stored as `(no error message)`. `work()` processes
 each job at most once per call, even with zero backoff, so one call
-cannot burn a job's whole attempt budget. Due jobs are leased
+cannot burn a job's whole attempt budget, and a due job whose
+budget was already exhausted before redelivery is counted in
+`Stats.dead_lettered` even though no handler ran for it. Due jobs are leased
 longest-due first (earliest `run_at_ms`, or passed deadline for an
 expired lease), then non-retries before retries, then lowest id:
 a zero-backoff poison retry cannot starve a waiting
@@ -198,7 +208,8 @@ has seen, never from a rewound reading.
 Producer retries are safe with `enqueue_idempotent`: if a producer
 crashes after the record is durable but before seeing the returned
 id, retrying with the same key returns that id instead of creating
-a duplicate. Keys survive restart and compaction as tombstones and
+a duplicate; the retry writes nothing, so its own schedule field
+is not validated against the first write's (which stands). Keys survive restart and compaction as tombstones and
 are retained until `forget_idempotency_key` drops a terminal
 job's key (done, dead-lettered, or compacted away), so unbounded
 key minting needs a forget policy. Forgetting is the end of the
@@ -219,7 +230,9 @@ ready or a superseded lease with the next sequential token;
 ack/fail/recovery/extension require the matching token on a leased
 job; requeue requires dead; counter headers appear only as the
 first record, and snapshot/tombstone records only inside a declared
-snapshot or a legacy snapshot prefix). Id or token gaps, leading-zero
+snapshot or a legacy snapshot prefix; inside a snapshot, one job
+id carries at most one idempotency entry across its `S`/`K`
+records and no two leases share a fencing token). Id or token gaps, leading-zero
 numbers, and snapshot records injected after operational records are
 corruption, not a smaller or reordered queue.
 An illegal live transition is rejected with no record written; an
@@ -244,6 +257,7 @@ K  <id>  <key>  <kind>  <payload>  <max_attempts>           idempotency tombston
 G  <key>                                                    forget tombstone
 P  <id>                                                     purge dead job
 T  <s_count>  <k_count>  <next_id>  <next_token>  <crc>      snapshot trailer
+B  <id_step>  <token_step>                                   counter advance (recovery/repair)
 ```
 
 Fields are tab-separated with `%`-escaping, numeric fields are parsed
@@ -251,9 +265,13 @@ strictly, and each record ends with a checksum tag (`#c<value>`).
 The value is hash-chained: it covers the previous record's checksum
 and this record's body under a fixed magic domain string
 (`bloodstack-queue/wal/v1`), so deleting, reordering, editing or
-splicing records breaks the next link and fails replay as
-corruption — including deletions the sequential id/token checks
-alone would miss, such as a dropped lease-extension record. The
+splicing records breaks the next link — including deletions the
+sequential id/token checks alone would miss, such as a dropped
+lease-extension record. A broken link with a record-shaped
+successor after it is corruption; a broken link in the final
+record, with nothing shaped after it, is classified as a torn
+tail instead (see Replay below), quarantined and reported rather
+than silently absorbed. The
 record shape is unchanged, so pre-chain logs (plain CRC-32C, or the
 legacy checksum of older versions) replay as the chain's prefix and
 migrate by chaining onto their last checksum, with no rewrite; a
@@ -261,7 +279,12 @@ reader that predates the chain fails closed on the first chained
 record instead of misreading it. The chain is a CRC, not a MAC: it
 detects damage and non-recomputing edits, not a writer who
 recomputes the whole chain. Job ids and fencing tokens are never
-reused, including across restarts and compaction.
+reused, including across restarts, compaction, torn-tail recovery
+and operator repair: dropping a quarantined suffix steps the
+counters past anything it could have issued, persisted as chained
+`B` records (one id and/or token step each, so an appended `B`
+cannot skip counters arbitrarily; a plain-CRC or multi-step `B`
+is corruption), at the price of a counter gap after recovery.
 
 Format generations only move forward within a log: pre-0.4
 tokenless shapes (legacy checksum), 0.4 token shapes (legacy
@@ -275,9 +298,12 @@ always use the shapes above, chained.
 Each append writes **only the new record** in append mode, never the
 whole log, and flushes it to stable storage before the operation
 returns (unless `durable` was explicitly turned off in options). The
-only whole-file writes are compaction and quarantine copies, both
-atomic replacements under the lock, so a crash during either leaves
-the old file or the new one, never a mixture. The lock is the
+only whole-file writes are compaction, quarantine copies, and
+torn-tail/repair truncation (valid prefix plus its `B` records in
+one replacement), all atomic replacements under the lock, so a
+crash during any of them leaves the old file or the new one, never
+a mixture — in particular never a truncated WAL with only part of
+the counter advance applied. The lock is the
 filesystem layer's sidecar lock file, never renamed, so a compaction
 rename cannot split writers onto two inodes. Call `compact()`
 periodically on long-lived queues to drop acked jobs and superseded
@@ -301,28 +327,55 @@ under that cap then fails fast until the cap is raised.
 Opening a queue replays the log in order and validates every record.
 Two kinds of damage are handled differently, and neither is silent:
 
-- **Torn final record** — bytes with no terminating newline at end of
-  file, the signature of a crash mid-append. The torn bytes are copied
-  to `<path>.quarantine`, truncated from the WAL (flushed), and the
-  queue opens on the valid prefix with `q.quarantined_bytes()`
-  reporting how much was set aside.
-- **Corrupt record** — a complete record that fails its checksum, is
-  not valid UTF-8, has an out-of-range or oversized field, or
-  describes an illegal state transition. Opening fails with
-  `std.Malformed` at the record's byte offset, the invalid suffix is
-  copied to `<path>.quarantine`, and the WAL itself is left untouched.
+- **Torn tail** — a damaged suffix with no record-shaped successor
+  after it: bytes with no terminating newline at end of file (crash
+  mid-append), or a complete final record that is not valid UTF-8
+  or fails its checksum with nothing shaped written after it (a
+  sector hole in an append that was never acknowledged — the
+  absence of a successor is the evidence it is the tail). The torn
+  bytes are copied to `<path>.quarantine`, the WAL is atomically
+  replaced with the valid prefix plus `B` counter-advance records
+  stepping the id/token counters past anything the dropped record
+  could have issued, and the queue opens on the prefix with
+  `q.quarantined_bytes()` and `q.recovery_report()` (`TornTail`,
+  first bad offset) reporting what was set aside.
+- **Corrupt record** — damage a torn write cannot explain: a bad
+  record with a record-shaped successor after it, a destroyed
+  newline merging two records, a blank line, snapshot-internal
+  damage, a format-generation downgrade, an out-of-range or
+  oversized field, or a checksum-valid record describing an
+  illegal state transition. Opening fails with `std.Malformed` at
+  the record's byte offset, the invalid suffix is copied to
+  `<path>.quarantine`, and the WAL itself is left untouched.
   Inspect the quarantine file, then call
-  `Queue.repair_quarantine(path)` to truncate the WAL to its valid
-  prefix and open again. Jobs described only by quarantined records
-  are not recovered automatically.
+  `Queue.repair_quarantine(path)` to replace the WAL with its valid
+  prefix plus the counter advance and open again. Jobs described
+  only by quarantined records are not recovered automatically.
+
+One ambiguity is inherent in the torn-tail rule: a complete final
+record whose checksum was damaged *after* it was acknowledged is
+byte-identical to an unacknowledged sector-hole append, so it too
+opens on the prefix with the record quarantined — the recovery
+report is the operator signal to inspect the quarantine. What the
+counter advance guarantees either way is that the dropped record's
+id and fencing token are never reissued: a dropped enqueue is
+recovered by the producer's idempotent retry under a fresh id, a
+dropped ack/fail/dead-letter makes the job live again
+(at-least-once), and a dropped lease/extension/recovery leaves the
+job pending with the old holder's token fenced out. Distinguishing
+acknowledged bit-rot from an unacknowledged hole would need a
+high-water-mark/commit marker with a second sync per operation;
+this package does not claim it (see Honest limits).
 
 The same rules apply when a refresh during an operation finds damage
 left by another writer: the suffix is quarantined and the operation
 fails with `std.Malformed` instead of absorbing it. A torn tail is
-also truncated, so retrying the operation proceeds; a corrupt suffix
-keeps failing until `repair_quarantine` runs. Each quarantine write
-replaces the previous `<path>.quarantine`; it is an inspection aid,
-not an archive.
+also truncated (with its counter advance), so retrying the
+operation proceeds; a corrupt suffix keeps failing until
+`repair_quarantine` runs. A previous, different quarantine copy is
+archived to `<path>.quarantine.<n>` before the new one lands, never
+overwritten, so a second incident does not destroy the first
+incident's evidence.
 
 The CRC detects torn and corrupted records; it is not a MAC and
 does not stop deliberate tampering by someone who can write the WAL.
@@ -396,10 +449,40 @@ Honest limits of the current design:
 
 - One WAL file on one filesystem: no replication, no failover, and
   replay/refresh cost grows with log size between compactions.
-- Flushing covers the WAL file's contents. Creating the WAL or
-  quarantine file also needs its directory entry to reach stable
-  storage, which this package does not flush explicitly; a power loss
-  at exactly that moment can lose a just-created file.
+- Torn-tail classification is proven against byte/sector fault
+  models and MemFs/real-filesystem tests, not against real power
+  loss: no fault-filesystem or VM power-cut claim is made. As
+  noted under Replay, acknowledged final-record bit-rot is
+  indistinguishable from an unacknowledged sector hole without a
+  high-water-mark/commit marker; the queue opens on the prefix,
+  quarantines the record, fences its id/token, and reports
+  `TornTail` — it does not silently pretend the record never
+  existed, but it also cannot recover it automatically.
+- Two torn-tail corners fail closed as corruption instead: the
+  first operational append after a legacy (pre-trailer) snapshot
+  prefix, if torn, needs `repair_quarantine` or compaction rather
+  than opening on the prefix; and a genuine tail record whose
+  fields literally spell the embedded-successor pattern (for
+  example kind `#c123` with payload `E`) is refused as corrupt for
+  operator repair, never silently dropped.
+- Counter advance is unary — one `B` record per id/token step —
+  and one recovery/repair is capped at
+  `MAX_COUNTER_ADVANCE_STEPS` (4,000,000) steps. A quarantined
+  suffix claiming counters further ahead (a crafted snapshot
+  header, say) fails closed with `std.Malformed`, WAL untouched
+  and quarantine preserved, instead of amplifying a few damaged
+  bytes into an unbounded write; such a WAL needs manual operator
+  intervention. Snapshot-shaped claims after an operational prefix
+  are bounded by record count for the same reason — snapshot
+  records only ever sit at the start of the file.
+- Flushing covers the WAL file's contents, and creating the WAL
+  flushes its parent directory so the name itself reaches stable
+  storage; compaction and quarantine replacements flush the
+  directory as part of their atomic rename. A previous, different
+  quarantine copy is archived to `<path>.quarantine.<n>` before the
+  new one lands, never overwritten. This is still one filesystem's
+  promise: storage that lies about flush completion, or a network
+  filesystem with broken locking/flush semantics, is outside it.
 - Deadlines trust the caller's `now_ms`. Clock skew between writers,
   or a caller passing the wrong epoch, can expire leases early or
   late; fencing still prevents a stale holder from settling a
@@ -436,14 +519,24 @@ after reopen: pending=1 due=0 leased=0 dead=0
 after compact: pending=1
 ```
 
-## Wire codecs: AMQP 0-9-1 and Kafka
+## Experimental wire codecs (L0): AMQP 0-9-1 and Kafka
+
+**Experimental, label L0.** These codecs encode and decode whole
+frames and structures; they are not a streaming client library
+and carry no broker-support claim. The surface is partial and
+unstable: field-table variants, limits, and error shapes may
+change before any tagged release that includes them.
 
 Both codecs are fail-closed: truncated input, a declared length above a
 caller-supplied cap, an unknown frame or field type, invalid UTF-8 in a
 string field, reserved bits set, or trailing bytes after a structure all
 fail with `std.Malformed` instead of yielding a partial value. Encoders
 validate ranges (a `shortstr` over 255 bytes, a basic method on channel 0,
-a `frame-max` under the 4096 minimum) before writing anything. Decoders
+a `frame-max` under the 4096 minimum, a negative Kafka api key or
+version, a single ack/nack/reject of delivery tag 0) before writing
+anything, and decoders mirror those checks -- including the SASL
+PLAIN response shape and mechanism-name syntax in
+connection.start-ok, so decode never accepts what encode refuses. Decoders
 report how many bytes they consumed, so a caller buffering a stream can
 keep the remainder for the next frame. The frame decoders also have
 `*_classified` variants (`amqp_decode_frame_classified`,
@@ -453,9 +546,9 @@ keep the remainder for the next frame. The frame decoders also have
 are a valid prefix — buffer more and retry — while `.Corrupt` (bad
 frame type, over-cap declaration, bad end octet, invalid contents of
 a complete frame) means no suffix can fix it and the stream should be
-abandoned. The codecs themselves open no
-socket; the clients below own the transport, sequencing and correlation
-ids on top of them.
+abandoned. The codecs themselves open no socket; the experimental client
+code below owns the transport, sequencing and correlation ids
+on top of them.
 
 ### AMQP 0-9-1
 
@@ -504,18 +597,30 @@ batches) and other Metadata versions are not covered, and there is no
 ApiVersions negotiation: the caller states whether an api version is
 flexible and picks versions both sides support.
 
-## Clients: AMQP and Kafka
+## Experimental client code (not a supported client): AMQP and Kafka
 
-Blocking TCP clients built on the codecs. One client is one connection
-used from one task at a time; methods return `Result<_, str>` and need
-`std.sys.Net` plus `std.sys.Dns`. Errors are plain strings — a broker
-close carries its reply code and text, and a Kafka correlation-id
-mismatch means the stream is desynchronised and the client should be
-closed rather than reused. Reads block until a full frame arrives or the
-peer closes; there is a connect timeout but no read timeout yet, and no
-TLS. Frame and response sizes are capped before buffering.
+**Experimental (L0), outside the first tagged release.**
+Blocking TCP client code built on the codecs above, exercised
+only against scripted fake brokers over loopback TCP (see
+Development); it has not been verified against a real RabbitMQ
+or Kafka broker, it has no TLS, and it makes no
+delivery-semantics promise. Nothing here moves jobs between
+the WAL and a broker. One client is one connection used from
+one task at a time; methods return `Result<_, str>` and need
+`std.sys.Net`, `std.sys.Dns` and `std.sys.Clock`. Errors are plain
+strings — a broker close carries its reply code and text, and a Kafka
+correlation-id mismatch means the stream is desynchronised and the
+client should be closed rather than reused. Reads and writes carry a
+stall budget (the connect timeout, extended after AMQP tune to twice
+the negotiated heartbeat when larger): a peer that goes silent past
+the budget is a named timeout error, not a hang; zero connect timeout
+with heartbeats disabled waits forever, explicitly. There is no TLS.
+Frame and response sizes are capped before buffering, and giant
+config values (frame-max past the inbound cap, channel/heartbeat past
+the u16 wire limit, Kafka response cap past the frame cap) are
+refused before dialing.
 
-### AMQP client
+### AMQP client code (experimental)
 
 Inside a function returning `Result<_, str>`, `?` propagates client
 errors directly:
@@ -539,15 +644,20 @@ client), and connection.open for the configured virtual host.
 Broker-initiated connection or channel close, at handshake or later, is
 answered with close-ok and reported with its reply code and text.
 
+The `guest`/`guest` defaults and PLAIN authentication are for
+local development only: with no TLS, PLAIN exposes the password
+on the wire. Do not use them against a broker reachable by
+anyone else.
+
 | Call | Meaning |
 |---|---|
 | `amqp_config(host)` | Defaults: port 5672, guest/guest, vhost `/`, channel-max 2047, frame-max 131072, heartbeat 60s, 10s connect timeout. Edit fields before connecting. |
 | `amqp_connect(config) -> Result<AmqpClient, str>` | Dial and handshake. |
 | `client.open_channel(n)` / `client.close_channel(n)` | Channel lifecycle; `n` is checked against the negotiated channel-max. |
 | `client.qos(channel, prefetch_count)` | basic.qos. |
-| `client.publish(channel, exchange, routing_key, properties, body)` / `client.publish_text(...)` | Publish, body chunked to the negotiated frame-max. No publisher-confirm wait: success means the frames were written. |
+| `client.publish(channel, exchange, routing_key, properties, body)` / `client.publish_text(...)` | Publish, body chunked to the negotiated frame-max (which counts the 8 frame overhead bytes, inbound as well as outbound); a method/content-header frame that itself exceeds frame-max (oversized headers table) is refused before sending. No publisher-confirm wait: success means the frames were written. |
 | `client.consume(channel, queue, consumer_tag, no_ack) -> Result<str, str>` | Start consuming; returns the confirmed consumer tag. |
-| `client.next_delivery() -> Result<AmqpDelivery, str>` | Wait for a delivery (heartbeats skipped; a basic.return is consumed and reported as an error). Deliveries that interleave while another call awaits its method-ok are stashed in arrival order and returned here first. |
+| `client.next_delivery() -> Result<AmqpDelivery, str>` | Wait for a delivery (heartbeats skipped; a basic.return is consumed and reported as an error). Deliveries that interleave while another call awaits its method-ok are stashed in arrival order (capped in count and in aggregate body bytes) and returned here first. |
 | `client.ack/nack/reject(channel, delivery_tag, ...)` | Settle a delivery. |
 | `client.cancel(channel, consumer_tag)` | Stop consuming. |
 | `client.heartbeat()` | Send a heartbeat frame. Sending them on schedule is the caller's job. |
@@ -558,7 +668,7 @@ transactions, publisher confirms, and automatic heartbeat scheduling or
 reconnection. Declare topology with the generic method-frame codec or
 broker tooling until declaration lands.
 
-### Kafka client
+### Kafka client code (experimental)
 
 ```blood
 let config = bloodstack_queue.kafka_config("127.0.0.1")
@@ -588,10 +698,26 @@ groups, record batches, broker failover and retries.
 
 ```bash
 blood check
-blood test    # including deterministic AMQP/Kafka codec
-              # fuzz and frame/job budget caps (fuzz_tests.blood)
+blood test    # test suite, including deterministic AMQP/Kafka codec
+              # fuzz, frame/job budget caps, and client tests
+              # against scripted fake brokers on loopback
 cd examples && blood run     # example worker
 ```
+
+No official test count is claimed for this package yet. The
+first public CI run on be91305 (run 52947839508, Blood 0.0.28)
+passed `blood check` but did not pass `blood test`; a later
+public CI run on 16e531b (run 52953156816) succeeded. Neither
+run record publishes a per-test enumeration, so neither a
+declared count nor a passed count is stated here, and the
+green run does not by itself show how much of the declared
+suite was discovered and executed. Earlier bare counts in this
+README were carried over from earlier, smaller suites and no
+longer matched the test declarations in the source; they are
+withdrawn rather than relabelled. The count becomes official
+only as passed_substantive from green public CI on a named SHA
+with a pinned toolchain, published with its enumeration. CI is
+a probe-non-gate pilot; no release claim rests on it.
 
 The queue tests cover FIFO leasing, delayed jobs, ack/fail semantics
 under fencing tokens, backoff timing and capping, dead-lettering and
@@ -601,12 +727,21 @@ and redelivery, lease extension, heartbeat and nack semantics,
 expired-lease recovery and
 dead-lettering, illegal live transitions writing no record, illegal
 transition records failing replay, torn tails (including a split UTF-8
-character) quarantined and truncated with the count reported, corrupt
+character and a checksum-damaged final record with no shaped
+successor) quarantined and truncated with the count reported,
+scan-ahead differential cases (middle damage, merged records,
+downgrade tails and blank lines staying corrupt; stale holders
+fenced after a dropped lease; dropped ids never reissued;
+refresh torn-once versus corrupt-until-repair; forged counter
+advance as corruption; atomic repair advance; snapshot-claim
+amplification and the counter-advance cap failing closed), corrupt
 records failing open explicitly with quarantine plus operator repair,
 payload escaping, job size caps, idempotent enqueue (retry dedup
 across writers/reopen, key conflicts, tombstones surviving
 done+compaction until forgotten, duplicate-key records as
-corruption), ack/fail rejection from ready and dead states, poison
+corruption, snapshot idempotency-id collisions and duplicate
+snapshot lease tokens as corruption, an idempotent retry stamped
+at the end of time), ack/fail rejection from ready and dead states, poison
 jobs dead-lettering after exactly max_attempts by fail and by lease
 expiry, truncated snapshots rejected, purge, zero-backoff work
 processing each job once per call, error capping, recovery reports,
@@ -636,4 +771,5 @@ Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the language.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT (`SPDX-License-Identifier: MIT`; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE)).
