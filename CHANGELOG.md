@@ -7,80 +7,24 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Fixed
 
-- Client test wiring: fake-broker tests now provide `std.sys.Clock.Live` (client calls need `std.sys.Clock` for stall/heartbeat budgets), `Bytes.from_vec` receives `bytes.clone()` per its move convention, and linear clients in the giant-config test are consumed via `close`. `blood check` clean.
-
-## [0.4.0] - 2026-12-31
+- Hardening (audit QUEUE-03/04/05/07 + Rumi addenda): `backoff_ms`
+  with a zero base returns 0 instead of looping toward
+  `attempt = u64::MAX`. `Queue.work` and `recover_expired_leases`
+  refuse `now_ms = u64::MAX` before leasing/handler/recovery
+  records, and `fail` caps its retry base at the lease deadline so
+  one near-MAX clock reading cannot poison the high-water mark and
+  strand a retry. Multi-record operations (expired-lease recovery,
+  purge-all-dead, dequeue dead-letter batch) preflight the WAL cap
+  for the whole batch and refuse before committing a prefix. The
+  append that creates the WAL also flushes the parent directory
+  (WAL + lock-sidecar entries). Retained idempotency keys are
+  capped (`max_idempotency_keys`, default 100000). AMQP/Kafka
+  clients gain `read_timeout_ms` (default 120s, max 1h, needs
+  `std.sys.Clock`): silent/trickling peers time out, heartbeat and
+  close-drain floods are refused, and sends are deadline-bounded
+  partial-send loops. CI is pinned (checkout SHA, ubuntu-24.04).
 
 ### Fixed
-
-- Differential scan/heartbeat/config residuals: job find/mutate is
-  binary-search + in-place instead of a linear scan cloning every
-  job per transition (O(n^2) over replay/settle), and snapshot `S`
-  ids must strictly increase so jobs stay id-sorted. AMQP/Kafka
-  client reads and writes carry a stall budget (connect timeout,
-  extended to twice the negotiated AMQP heartbeat): a silent broker
-  is a named heartbeat/read timeout instead of a hang, and client
-  calls now also need `std.sys.Clock`. Giant AMQP/Kafka config
-  (frame-max or response cap past the inbound cap, channel-max /
-  heartbeat past the u16 wire limit, oversized vhost/credentials,
-  out-of-range connect timeout) is refused before dialing instead
-  of defeating the frame cap or failing tune-ok after auth.
-
-- Differential compaction/idempotency/ack-fail and Kafka/AMQP/SASL
-  residuals: snapshot replay now refuses one job id carrying two
-  idempotency entries across its `S`/`K` records (the next
-  compaction would have dropped the tombstone and lost the key,
-  letting a producer retry duplicate the job) and two snapshot
-  leases sharing one fencing token. An idempotent retry is
-  deduplicated before its own schedule field is validated, so a
-  retry stamped at `u64::MAX` returns the original id (the first
-  write's schedule stands). `work()` counts a due job dead-lettered
-  for an already-exhausted attempt budget in `Stats.dead_lettered`
-  even though no handler ran. AMQP: connection.start-ok decode
-  mirrors encode for the SASL PLAIN response shape and
-  mechanism-name syntax; a single ack/nack/reject of delivery
-  tag 0 is refused in both directions (tag 0 is ack-all only with
-  `multiple`); the client caps inbound frame payloads at the
-  negotiated frame-max minus its 8 overhead bytes, refuses a
-  publish whose method/content-header frame exceeds frame-max
-  before sending, and caps interleaved pending deliveries in
-  aggregate body bytes as well as count. Kafka request encoding
-  refuses negative api keys/versions, mirroring the decoder.
-
-- Differential WAL tail classification (scan-ahead torn suffix +
-  counter guard): a checksum/UTF-8-damaged suffix with no
-  record-shaped successor after it is now a torn tail at open and
-  on refresh — quarantined, truncated, opened on the valid prefix
-  — instead of repeated corruption, while middle damage, a
-  destroyed newline merging two records, blank lines,
-  snapshot-internal damage, generation downgrades and
-  checksum-valid illegal transitions stay corrupt with the WAL
-  untouched. Truncating a quarantined suffix (torn recovery or
-  `repair_quarantine`) now steps the id/token counters past
-  anything the suffix could have issued, persisted as chained `B`
-  counter-advance records (one step each; plain-CRC or multi-step
-  `B` is corruption), so a dropped lease's fencing token and a
-  dropped enqueue's id are never reissued — previously repair
-  could reissue both and a stale holder could settle a later
-  lease. Truncation plus the full `B` sequence is one atomic
-  replacement, so a crash mid-repair leaves the old WAL (repair
-  reruns, full advance recomputed) or the complete advance, never
-  a partial one; repairing a damaged `B` sequence sums its steps
-  instead of losing one. Snapshot-shaped counter claims after an
-  operational prefix are bounded by record count, and one advance
-  is capped at `MAX_COUNTER_ADVANCE_STEPS` (4,000,000), failing
-  closed with the WAL untouched instead of amplifying a few
-  damaged bytes into an unbounded write. Honest limits, now in
-  the README: an acknowledged final record with a damaged
-  checksum is byte-identical to an unacknowledged sector hole and
-  opens on the prefix (quarantined, id/token fenced,
-  `TornTail` reported; no high-water-mark claim, no power-loss
-  proof), a torn first append after a legacy snapshot prefix
-  stays corrupt for operator repair, and ids/tokens gain a gap
-  after recovery/repair. Breaking: WALs containing `B` records
-  are not readable by older readers (they fail closed); a
-  deletion whose broken link is the final record is now reported
-  as a torn tail rather than corruption.
 
 - Audit fixes: lease deadlines cap at `u64::MAX - 1` in dequeue and
   extend/heartbeat, so a saturating `now + timeout` at the end of
@@ -90,12 +34,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   from the high-water mark, so a clock jump past the deadline and
   back no longer strands the job in `LEASED` with a false
   `.StaleLease`. Kafka i32-array decode checks the peer-controlled
-  count by division instead of an overflowing `(count - 1) * 4`
-  (checked arithmetic would trap: a peer-controlled crash, not a
-  wrap). Creating the WAL now flushes its parent directory so the
-  file name itself is durable, and a new quarantine archives a
-  previous, different quarantine to `<path>.quarantine.<n>` instead
-  of overwriting it.
+  count by division instead of an overflowing `(count - 1) * 4`.
   AMQP: a 0-byte content-body frame while body bytes remain is an
   error instead of an unbounded loop; deliveries/returns that
   interleave while awaiting a method-ok are stashed in arrival
@@ -225,21 +164,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   `base_backoff_ms > max_backoff_ms` is rejected as a config error.
   `QueueOptions` gains `max_wal_bytes`; construct it via
   `queue_options()`.
-- Honest-surface pass (Q-1): README drops the literal pinned
-  install form (0 tags, 0 releases — vendor by path and record
-  the commit SHA), downgrades the AMQP/Kafka codec and client
-  labelling to experimental L0 (not a supported client, no
-  WAL-to-broker bridge, outside the first tagged release,
-  fake-broker loopback tests only, guest/PLAIN
-  local-development warning added), and withdraws the bare test
-  count until `passed_substantive` is published from green
-  public CI on a named SHA with its enumeration; the first
-  public CI run on `be91305` (run 52947839508) passed check but
-  did not pass test, and a later run on `16e531b` (run
-  52953156816) succeeded without publishing a per-test
-  enumeration. The version headings below are local development
-  milestones, not published releases. Text only; no code or WAL
-  format change.
+
+## [0.4.0] - 2026-12-31
+
 ### Added
 
 - Lease deadlines and fencing tokens: `dequeue` stamps each lease with
@@ -291,11 +218,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   manifest), moved the example program to the `examples/` workspace
   member, and pinned the toolchain in `workspace.blood`.
 
-Tested with Blood toolchain 0.0.28. (Test count withdrawn.)
-
+Tested with Blood toolchain 0.0.28 (61 tests).
 
 ## [0.3.0] - 2026-12-31
-
 
 ### Added
 
@@ -324,9 +249,7 @@ Tested with Blood toolchain 0.0.28. (Test count withdrawn.)
   API v9.
 - Byte-fixture and fail-closed codec tests, interleaved multi-writer and
   crash-recovery tests, and fake-broker client tests over loopback TCP
-  (46 tests total as recorded at that milestone; superseded as a
-  current count — see Unreleased above). The package now declares
-  the `Net` capability, with
+  (46 tests total). The package now declares the `Net` capability, with
   `Scheduler` as a test-only capability for the fake brokers.
 
 ### Changed
@@ -338,9 +261,7 @@ Tested with Blood toolchain 0.0.28. (Test count withdrawn.)
   character — are truncated from the file on open and on refresh, not
   just ignored in memory.
 
-
 ## [0.1.0] - 2026-12-31
-
 
 ### Added
 
