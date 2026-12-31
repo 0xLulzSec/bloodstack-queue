@@ -4,9 +4,9 @@ namespace bloodstack_queue
 // channel handshakes, and the basic class (publish / consume / deliver
 // and friends) with content header properties and field tables.
 //
-// This is a codec only: it turns values into bytes and bytes back into
-// values. It opens no socket, runs no handshake state machine and
-// tracks no channels; a caller owns the transport and the sequencing
+// This file is the codec only: it turns values into bytes and bytes
+// back into values, opens no socket and tracks no channels. The
+// blocking client in client.blood owns the transport and sequencing
 // (protocol header, connection.start/start-ok, tune/tune-ok, open,
 // then channel.open before basic methods on that channel).
 //

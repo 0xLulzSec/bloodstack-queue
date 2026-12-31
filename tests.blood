@@ -229,3 +229,234 @@ test "in-memory queue needs no file" {
         assert q.pending_count() == 0
     }
 }
+
+test "two writers share one wal without losing jobs or ids" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open("q.wal")?
+        let b = Queue.open("q.wal")?
+        // Interleaved enqueues from stale snapshots: ids must still be
+        // unique and no record may overwrite another writer's.
+        let a1 = a.enqueue("email", "a1@example.com", 3, 0)?
+        let b1 = b.enqueue("email", "b1@example.com", 3, 0)?
+        let a2 = a.enqueue("email", "a2@example.com", 3, 0)?
+        let b2 = b.enqueue("email", "b2@example.com", 3, 0)?
+        assert a1 == 1 && b1 == 2 && a2 == 3 && b2 == 4
+        a.reload()?
+        b.reload()?
+        assert a.pending_count() == 4
+        assert b.pending_count() == 4
+        // A lease by one writer is not handed to the other.
+        let leased_a = a.dequeue(0)?
+        let leased_b = b.dequeue(0)?
+        assert (leased_a ?? a.jobs[0].clone()).id == a1
+        assert (leased_b ?? b.jobs[0].clone()).id == b1
+        assert a.ack(a1)?
+        // B sees A's ack after refresh: acking again is a no-op.
+        assert !b.ack(a1)?
+        assert b.ack(b1)?
+        let reopened = Queue.open("q.wal")?
+        assert reopened.pending_count() == 2
+        let next = reopened.dequeue(0)?
+        assert (next ?? reopened.jobs[0].clone()).id == a2
+    }
+}
+
+test "writer sees other writer jobs on next operation" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open("q.wal")?
+        let b = Queue.open("q.wal")?
+        let _ = b.enqueue("email", "from-b@example.com", 3, 0)?
+        // A's snapshot is stale until it operates or reloads.
+        assert a.pending_count() == 0
+        let job = a.dequeue(0)?
+        assert (job ?? a.jobs[0].clone()).payload == "from-b@example.com"
+        assert a.ack((job ?? a.jobs[0].clone()).id)?
+        b.reload()?
+        assert b.pending_count() == 0
+    }
+}
+
+test "reload does not steal another writer lease but reopen recovers" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open("q.wal")?
+        let b = Queue.open("q.wal")?
+        let id = a.enqueue("email", "a@example.com", 3, 0)?
+        let _ = a.dequeue(0)?
+        // B was open before the lease; refreshing must not redeliver it.
+        b.reload()?
+        assert b.leased_count() == 1
+        assert b.dequeue(0)? is .None
+        // Reopening is the crash-recovery act: the unacked lease returns.
+        let recovered = Queue.open("q.wal")?
+        assert recovered.leased_count() == 0
+        let again = recovered.dequeue(0)?
+        assert (again ?? recovered.jobs[0].clone()).id == id
+        assert (again ?? recovered.jobs[0].clone()).attempts == 2
+    }
+}
+
+test "compact by one writer does not lose other writer jobs" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open("q.wal")?
+        let b = Queue.open("q.wal")?
+        let a1 = a.enqueue("email", "a1@example.com", 3, 0)?
+        let _ = a.dequeue(0)?
+        assert a.ack(a1)?
+        let b1 = b.enqueue("email", "b1@example.com", 3, 0)?
+        // A compacts from a stale snapshot; refresh under the lock must
+        // keep B's job in the snapshot.
+        a.compact()?
+        let a2 = a.enqueue("email", "a2@example.com", 3, 0)?
+        assert a2 > b1
+        let reopened = Queue.open("q.wal")?
+        assert reopened.pending_count() == 2
+        let first = reopened.dequeue(0)?
+        assert (first ?? reopened.jobs[0].clone()).id == b1
+        let second = reopened.dequeue(0)?
+        assert (second ?? reopened.jobs[0].clone()).id == a2
+    }
+}
+
+test "append writes only the new record" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let i: u64 = 0
+        loop {
+            if i >= 20 { break }
+            let _ = q.enqueue("email", "user-${i}@example.com", 3, 0)?
+            i = i + 1
+        }
+        let before = std.sys.Fs.read_text("q.wal")?
+        let _ = q.enqueue("email", "last@example.com", 3, 0)?
+        let after = std.sys.Fs.read_text("q.wal")?
+        // The old log is an untouched prefix and growth is one record,
+        // far smaller than rewriting the whole log.
+        assert after.starts_with(before)
+        assert after.len() - before.len() < before.len() / 4
+    }
+}
+
+test "torn tail is truncated from the file on open" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let valid = std.sys.Fs.read_text("q.wal")?
+        std.sys.write_text("q.wal", "${valid}E\t2\temail\tpartial")?
+        let recovered = Queue.open("q.wal")?
+        assert recovered.pending_count() == 1
+        // The file itself is repaired, not just the in-memory view.
+        assert std.sys.Fs.read_text("q.wal")? == valid
+        let other = Queue.open("q.wal")?
+        let id = other.enqueue("email", "b@example.com", 3, 0)?
+        assert id == 2
+        let again = Queue.open("q.wal")?
+        assert again.pending_count() == 2
+    }
+}
+
+test "torn tail splitting a utf8 character recovers" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let valid = std.sys.Fs.read("q.wal")?
+        // A crash mid-append can leave half of a multi-byte character.
+        let torn = valid.clone()
+        torn.push(0xc3)
+        std.sys.Fs.write("q.wal", torn)?
+        let recovered = Queue.open("q.wal")?
+        assert recovered.pending_count() == 1
+        assert std.sys.Fs.read("q.wal")?.len() == valid.len()
+        let id = recovered.enqueue("email", "ü@example.com", 3, 0)?
+        assert id == 2
+        let again = Queue.open("q.wal")?
+        assert again.pending_count() == 2
+    }
+}
+
+test "crash during another writer append is repaired on refresh" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open("q.wal")?
+        let b = Queue.open("q.wal")?
+        let _ = a.enqueue("email", "a@example.com", 3, 0)?
+        // Simulate B crashing mid-append: torn bytes after A's record.
+        let log = std.sys.Fs.read_text("q.wal")?
+        std.sys.write_text("q.wal", "${log}E\t2\temail\ttorn")?
+        // A's next operation refreshes, truncates the torn tail, and its
+        // own record stays readable.
+        let id = a.enqueue("email", "b@example.com", 3, 0)?
+        assert id == 2
+        let reopened = Queue.open("q.wal")?
+        assert reopened.pending_count() == 2
+        let _ = b
+    }
+}
+
+test "queue operation takes the wal file lock" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let held = std.sys.Fs.lock_path("q.wal")?
+        defer std.sys.Fs.Lock.release(move held)
+        // MemFs locks do not wait, so a contended operation fails
+        // instead of writing without the lock. On a real filesystem
+        // lock_path blocks until the holder releases.
+        let blocked = try {
+            let _ = q.enqueue("email", "a@example.com", 3, 0)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert blocked
+    }
+}
+
+test "durable queue flushes and recovers like the default" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with_durable("q.wal", 10, 100)?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let _ = q.dequeue(0)?
+        let recovered = Queue.open_durable("q.wal")?
+        assert recovered.pending_count() == 1
+        let again = recovered.dequeue(0)?
+        assert (again ?? recovered.jobs[0].clone()).id == id
+        assert recovered.ack(id)?
+        recovered.compact()?
+        let reopened = Queue.open("q.wal")?
+        assert reopened.pending_count() == 0
+    }
+}
+
+test "shared open does not steal leases and recover_leases releases them" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let id = a.enqueue("email", "a@example.com", 3, 0)?
+        let _ = a.dequeue(0)?
+        // A second writer starting now must not redeliver A's lease.
+        let b = Queue.open_shared("q.wal")?
+        assert b.leased_count() == 1
+        assert b.dequeue(0)? is .None
+        // Once A is known gone, explicit recovery releases the lease,
+        // preserving the attempt count, and persists across reopen.
+        assert b.recover_leases(100)? == 1
+        assert b.recover_leases(100)? == 0
+        let c = Queue.open_shared("q.wal")?
+        assert c.dequeue(99)? is .None
+        let job = c.dequeue(100)?
+        assert (job ?? c.jobs[0].clone()).id == id
+        assert (job ?? c.jobs[0].clone()).attempts == 2
+    }
+}
+
+test "options open combines shared and durable" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.recover_leases = false
+        options.durable = true
+        options.base_backoff_ms = 10
+        let q = Queue.open_with_options("q.wal", options)?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let _ = q.dequeue(0)?
+        assert q.fail(id, 0, "boom")? is .Retrying
+        assert q.dequeue(9)? is .None
+        assert q.dequeue(10)? is .Some(_)
+    }
+}

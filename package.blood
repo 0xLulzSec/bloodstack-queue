@@ -1,9 +1,10 @@
-/// Persistent job queue in pure Blood with leases, exponential-backoff retry, dead-lettering, and delayed jobs.
+/// Persistent job queue in pure Blood with leases, exponential-backoff retry, dead-lettering, delayed jobs, multi-writer WAL locking, and AMQP/Kafka wire codecs with blocking clients.
 Package {
     name: "bloodstack_queue"
-    version: "0.2.0"
+    version: "0.3.0"
     toolchain: "0.0.28"
     entry: "bloodstack_queue.main"
-    caps: [.Fs, .Stdio]
+    caps: [.Fs, .Net, .Stdio]
+    test_caps: [.Scheduler]
     deps: []
 }

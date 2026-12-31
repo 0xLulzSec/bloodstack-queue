@@ -4,10 +4,10 @@ namespace bloodstack_queue
 // headers, the primitive field encodings, and a full Metadata API
 // version 9 codec (the first flexible version of that API).
 //
-// This is a codec only: it opens no socket, performs no ApiVersions
-// negotiation, SASL or TLS, and tracks no correlation ids. A caller
-// owns the transport, picks api versions both sides support, and
-// matches responses to requests by correlation id.
+// This file is the codec only: it opens no socket and performs no
+// ApiVersions negotiation, SASL or TLS. The blocking client in
+// client.blood owns the transport and correlation ids; api versions
+// are still the caller's pick, since there is no negotiation yet.
 //
 // Wire layout recap (fixed-width integers big-endian):
 //   frame: size:i32 (bytes following) header body

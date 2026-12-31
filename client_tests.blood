@@ -1,0 +1,576 @@
+namespace bloodstack_queue
+
+// Fake-broker tests for the AMQP and Kafka clients: a scripted broker
+// runs in a forked task on a loopback listener and speaks the real
+// wire protocol through the same codecs, checking what the client
+// sends and answering as a broker would. The broker returns a summary
+// string of named checks; the client script does the same, and the
+// test asserts both summaries are clean.
+
+fn check(summary: str, name: str, ok: bool) -> str {
+    if ok { "${summary}ok:${name};" } else { "${summary}FAIL:${name};" }
+}
+
+fn fake_read_exact(fd: std.os.Fd, mut buffer: Vec<u8>, n: u64) -> Vec<u8> needs { std.sys.Net } {
+    loop {
+        if buffer.len() >= n { break }
+        if !broker_fill(fd, mut buffer) { return [] }
+    }
+    let out = buffer.slice(0, n)
+    buffer = buffer.slice(n, buffer.len())
+    out
+}
+
+fn fake_amqp_frame(fd: std.os.Fd, mut buffer: Vec<u8>) -> Option<AmqpFrame> needs { std.sys.Net } {
+    loop {
+        if buffer.len() >= 7 {
+            let size = buffer[3].to_u64() * 16777216 + buffer[4].to_u64() * 65536
+                + buffer[5].to_u64() * 256 + buffer[6].to_u64()
+            if buffer.len() >= 7 + size + 1 {
+                let decoded = match try amqp_decode_frame(buffer, 1048576) {
+                    .Ok(v) => v,
+                    .Err(_) => return .None,
+                }
+                buffer = buffer.slice(decoded.consumed, buffer.len())
+                return .Some(decoded.frame)
+            }
+        }
+        if !broker_fill(fd, mut buffer) { return .None }
+    }
+}
+
+fn fake_amqp_method(fd: std.os.Fd, mut buffer: Vec<u8>) -> Option<AmqpMethod> needs { std.sys.Net } {
+    let frame = fake_amqp_frame(fd, mut buffer)
+    if frame is .None { return .None }
+    match try amqp_decode_method(frame ?? AmqpFrame { frame_type: 0, channel: 0, payload: [] }) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn fake_send(fd: std.os.Fd, bytes: Vec<u8>) needs { std.sys.Net } {
+    let _ = broker_send(fd, bytes)
+}
+
+// Scripted AMQP broker for the full client flow. Negotiates a small
+// frame-max so the client's publish body must be chunked.
+fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let summary = ""
+    let conn = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept;",
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let buffer = Vec.new<u8>()
+    let header = fake_read_exact(conn, mut buffer, 8)
+    summary = check(summary, "protocol-header", header == amqp_protocol_header())
+    fake_send(conn, amqp_encode_connection_start(0, AmqpConnectionStart {
+        version_major: 0,
+        version_minor: 9,
+        server_properties: [amqp_field_str("product", "fake-broker")],
+        mechanisms: "PLAIN AMQPLAIN",
+        locales: "en_US",
+    }) ?? [])
+    let start_ok_method = fake_amqp_method(conn, mut buffer)
+    let start_ok = match try amqp_decode_connection_start_ok(
+        start_ok_method ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpConnectionStartOk {
+            client_properties: [], mechanism: "", response: "", locale: "",
+        },
+    }
+    summary = check(summary, "start-ok-mechanism", start_ok.mechanism == "PLAIN")
+    summary = check(summary, "start-ok-response",
+        start_ok.response == amqp_plain_response("guest", "guest"))
+    summary = check(summary, "start-ok-locale", start_ok.locale == "en_US")
+    fake_send(conn, amqp_encode_connection_tune(AmqpConnectionTune {
+        channel_max: 16,
+        frame_max: 8192,
+        heartbeat_seconds: 30,
+    }) ?? [])
+    let tune_ok_method = fake_amqp_method(conn, mut buffer)
+    let tune_ok = match try amqp_decode_connection_tune_ok(
+        tune_ok_method ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpConnectionTune { channel_max: 0, frame_max: 0, heartbeat_seconds: 0 },
+    }
+    summary = check(summary, "tune-ok",
+        tune_ok.channel_max == 16 && tune_ok.frame_max == 8192 && tune_ok.heartbeat_seconds == 30)
+    let open_method = fake_amqp_method(conn, mut buffer)
+    let open = match try amqp_decode_connection_open(
+        open_method ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpConnectionOpen { virtual_host: "" },
+    }
+    summary = check(summary, "open-vhost", open.virtual_host == "/")
+    fake_send(conn, amqp_encode_connection_open_ok() ?? [])
+    // A heartbeat the client must skip while waiting for channel.open-ok.
+    fake_send(conn, amqp_encode_heartbeat() ?? [])
+    let channel_open = fake_amqp_method(conn, mut buffer)
+    summary = check(summary, "channel-open",
+        (channel_open ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }).channel == 1)
+    fake_send(conn, amqp_encode_channel_open_ok(1) ?? [])
+    let qos = fake_amqp_method(conn, mut buffer)
+    let qos_decoded = match try amqp_decode_basic_qos(
+        qos ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpBasicQos { prefetch_size: 0, prefetch_count: 0, global: false },
+    }
+    summary = check(summary, "qos", qos_decoded.prefetch_count == 10)
+    fake_send(conn, amqp_encode_basic_qos_ok(1) ?? [])
+    // Published message: method, content header, chunked body frames.
+    let publish = fake_amqp_method(conn, mut buffer)
+    let publish_decoded = match try amqp_decode_basic_publish(
+        publish ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpBasicPublish {
+            exchange: "", routing_key: "", mandatory: false, immediate: false,
+        },
+    }
+    summary = check(summary, "publish-routing",
+        publish_decoded.exchange == "jobs" && publish_decoded.routing_key == "email")
+    let header_frame = fake_amqp_frame(conn, mut buffer)
+    let content_header = match try amqp_decode_content_header(
+        header_frame ?? AmqpFrame { frame_type: 0, channel: 0, payload: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpContentHeader {
+            channel: 0, class_id: 0, body_size: 0, properties: amqp_empty_properties(),
+        },
+    }
+    summary = check(summary, "publish-body-size", content_header.body_size == 20000)
+    let body = Vec.new<u8>()
+    let body_frames: u64 = 0
+    loop {
+        if body.len() >= content_header.body_size { break }
+        let frame = fake_amqp_frame(conn, mut buffer)
+        if frame is .None { break }
+        let f = frame ?? AmqpFrame { frame_type: 0, channel: 0, payload: [] }
+        if f.frame_type != AMQP_FRAME_BODY { break }
+        // Every body frame must fit the negotiated frame-max.
+        summary = check(summary, "publish-chunk-fits", f.payload.len() + 8 <= 8192)
+        body_frames = body_frames + 1
+        for b in f.payload { body.push(b) }
+    }
+    summary = check(summary, "publish-chunked", body_frames >= 3)
+    summary = check(summary, "publish-body",
+        body.len() == 20000 && body[0] == 0u8 && body[19999u64] == (19999u64 % 251).to_u8())
+    // Consume, then deliver one message.
+    let consume = fake_amqp_method(conn, mut buffer)
+    let consume_decoded = match try amqp_decode_basic_consume(
+        consume ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpBasicConsume {
+            queue: "", consumer_tag: "", no_local: false, no_ack: false,
+            exclusive: false, no_wait: false, arguments: [],
+        },
+    }
+    summary = check(summary, "consume-queue", consume_decoded.queue == "jobs")
+    fake_send(conn, amqp_encode_basic_consume_ok(1, "ctag-1") ?? [])
+    let props = amqp_empty_properties()
+    props.content_type = .Some("text/plain")
+    fake_send(conn, amqp_encode_basic_deliver(1, AmqpBasicDeliver {
+        consumer_tag: "ctag-1",
+        delivery_tag: 42,
+        redelivered: false,
+        exchange: "jobs",
+        routing_key: "email",
+    }) ?? [])
+    fake_send(conn, amqp_encode_content_header(AmqpContentHeader {
+        channel: 1,
+        class_id: AMQP_CLASS_BASIC,
+        body_size: 9,
+        properties: props,
+    }) ?? [])
+    fake_send(conn, amqp_encode_frame(AMQP_FRAME_BODY, 1, std.bytes.of_str("hello job")) ?? [])
+    let ack = fake_amqp_method(conn, mut buffer)
+    let ack_decoded = match try amqp_decode_basic_ack(
+        ack ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpBasicAck { delivery_tag: 0, multiple: false },
+    }
+    summary = check(summary, "ack", ack_decoded.delivery_tag == 42)
+    // The client's own heartbeat arrives as a heartbeat frame.
+    let heartbeat = fake_amqp_frame(conn, mut buffer)
+    summary = check(summary, "client-heartbeat",
+        (heartbeat ?? AmqpFrame { frame_type: 0, channel: 0, payload: [] }).frame_type
+            == AMQP_FRAME_HEARTBEAT)
+    let channel_close = fake_amqp_method(conn, mut buffer)
+    summary = check(summary, "channel-close", channel_close is .Some(_))
+    fake_send(conn, amqp_encode_channel_close_ok(1) ?? [])
+    let connection_close = fake_amqp_method(conn, mut buffer)
+    let close_decoded = match try amqp_decode_connection_close(
+        connection_close ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpClose { reply_code: 0, reply_text: "", class_id: 0, method_id: 0 },
+    }
+    summary = check(summary, "connection-close", close_decoded.reply_code == 200)
+    fake_send(conn, amqp_encode_connection_close_ok() ?? [])
+    summary
+}
+
+fn amqp_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns } {
+    let summary = ""
+    let config = amqp_config("127.0.0.1")
+    config.port = port
+    let client = match amqp_connect(config) {
+        .Ok(v) => v,
+        .Err(m) => return "FAIL:connect:${m};",
+    }
+    summary = check(summary, "negotiated",
+        client.channel_max == 16 && client.frame_max == 8192 && client.heartbeat_seconds == 30)
+    summary = check(summary, "server-properties",
+        client.server_properties.len() == 1 && client.server_properties[0].text == "fake-broker")
+    summary = check(summary, "open-channel", client.open_channel(1) is .Ok(_))
+    summary = check(summary, "channel-over-max-rejected", client.open_channel(99) is .Err(_))
+    summary = check(summary, "qos", client.qos(1, 10) is .Ok(_))
+    let body = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 20000 { break }
+        body.push((i % 251).to_u8())
+        i = i + 1
+    }
+    summary = check(summary, "publish",
+        client.publish(1, "jobs", "email", amqp_empty_properties(), body) is .Ok(_))
+    let tag = match client.consume(1, "jobs", "", false) {
+        .Ok(v) => v,
+        .Err(m) => "FAIL:${m}",
+    }
+    summary = check(summary, "consume-tag", tag == "ctag-1")
+    let delivery = match client.next_delivery() {
+        .Ok(v) => v,
+        .Err(m) => {
+            let _ = client.close()
+            return "${summary}FAIL:delivery:${m};"
+        },
+    }
+    summary = check(summary, "delivery-tag", delivery.delivery_tag == 42)
+    summary = check(summary, "delivery-body",
+        (std.bytes.to_str(delivery.body) ?? "") == "hello job")
+    summary = check(summary, "delivery-properties",
+        (delivery.properties.content_type ?? "") == "text/plain")
+    summary = check(summary, "ack", client.ack(1, delivery.delivery_tag) is .Ok(_))
+    summary = check(summary, "heartbeat", client.heartbeat() is .Ok(_))
+    summary = check(summary, "close-channel", client.close_channel(1) is .Ok(_))
+    summary = check(summary, "close", client.close() is .Ok(_))
+    summary
+}
+
+fn run_amqp_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let broker = fork { amqp_fake_broker(listener) }
+        let client_summary = amqp_client_script(port)
+        let broker_summary = std.tasks.Task.join_ok(move broker)
+        summaries = "client[${client_summary}]broker[${broker_summary}]"
+    }
+    summaries
+}
+
+test "amqp client handshake publish consume against fake broker" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let summaries = run_amqp_client_test()
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:publish-chunked")
+        assert summaries.contains("ok:delivery-body")
+        assert summaries.contains("ok:close;")
+    }
+}
+
+// Broker that refuses the handshake with connection.close, as a wrong
+// virtual host or bad credentials would.
+fn amqp_refusing_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let conn = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept;",
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let buffer = Vec.new<u8>()
+    let _ = fake_read_exact(conn, mut buffer, 8)
+    fake_send(conn, amqp_encode_connection_start(0, AmqpConnectionStart {
+        version_major: 0,
+        version_minor: 9,
+        server_properties: [],
+        mechanisms: "PLAIN",
+        locales: "en_US",
+    }) ?? [])
+    let _ = fake_amqp_method(conn, mut buffer)
+    fake_send(conn, amqp_encode_connection_close(AmqpClose {
+        reply_code: 403,
+        reply_text: "ACCESS_REFUSED - Login was refused",
+        class_id: 10,
+        method_id: 11,
+    }) ?? [])
+    // The client must answer close-ok before dropping the socket.
+    let close_ok = fake_amqp_method(conn, mut buffer)
+    let answered = match try amqp_decode_connection_close_ok(
+        close_ok ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    check("", "close-ok-answered", answered)
+}
+
+fn run_amqp_refused_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let broker = fork { amqp_refusing_broker(listener) }
+        let config = amqp_config("127.0.0.1")
+        config.port = port
+        let client_summary = match amqp_connect(config) {
+            .Ok(client) => {
+                let _ = client.close()
+                "FAIL:connect-succeeded;"
+            },
+            .Err(m) => check("", "refused-with-code", m.contains("403")),
+        }
+        let broker_summary = std.tasks.Task.join_ok(move broker)
+        summaries = "client[${client_summary}]broker[${broker_summary}]"
+    }
+    summaries
+}
+
+test "amqp client reports broker close during handshake" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let summaries = run_amqp_refused_test()
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:refused-with-code")
+        assert summaries.contains("ok:close-ok-answered")
+    }
+}
+
+// ---------- Kafka fake broker ----------
+
+fn fake_kafka_frame(fd: std.os.Fd, mut buffer: Vec<u8>) -> Vec<u8> needs { std.sys.Net } {
+    let head = fake_read_exact(fd, mut buffer, 4)
+    if head.len() < 4 { return [] }
+    let size = head[0].to_u64() * 16777216 + head[1].to_u64() * 65536
+        + head[2].to_u64() * 256 + head[3].to_u64()
+    let payload = fake_read_exact(fd, mut buffer, size)
+    w_cat(head, payload)
+}
+
+fn kafka_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let summary = ""
+    let conn = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept;",
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let buffer = Vec.new<u8>()
+    // First request: metadata for ["jobs"], correlation 0.
+    let frame1 = fake_kafka_frame(conn, mut buffer)
+    let request1 = match try kafka_decode_metadata_request_v9(frame1, 1048576) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:request1-decode;",
+    }
+    summary = check(summary, "request1-correlation", request1.header.correlation_id == 0)
+    summary = check(summary, "request1-client-id",
+        (request1.header.client_id ?? "") == "bloodstack-queue")
+    let body1 = match try kafka_decode_metadata_request_v9_body(request1.body) {
+        .Ok(v) => v,
+        .Err(_) => KafkaMetadataRequest {
+            topics: .None,
+            allow_auto_topic_creation: false,
+            include_cluster_authorized_operations: false,
+            include_topic_authorized_operations: false,
+        },
+    }
+    let topics1 = body1.topics ?? []
+    summary = check(summary, "request1-topics", topics1.len() == 1 && topics1[0] == "jobs")
+    fake_send(conn, kafka_encode_metadata_response_v9(0, KafkaMetadataResponse {
+        throttle_time_ms: 0,
+        brokers: [KafkaBroker { node_id: 1, host: "127.0.0.1", port: 9092, rack: .None }],
+        cluster_id: .Some("fake-cluster"),
+        controller_id: 1,
+        topics: [KafkaTopicMetadata {
+            error_code: 0,
+            name: "jobs",
+            is_internal: false,
+            partitions: [KafkaPartition {
+                error_code: 0,
+                partition_index: 0,
+                leader_id: 1,
+                leader_epoch: 0,
+                replica_nodes: [1],
+                isr_nodes: [1],
+                offline_replicas: [],
+            }],
+            topic_authorized_operations: 0 - 2147483648,
+        }],
+        cluster_authorized_operations: 0 - 2147483648,
+    }) ?? [])
+    // Second request: metadata for all topics, correlation 1.
+    let frame2 = fake_kafka_frame(conn, mut buffer)
+    let request2 = match try kafka_decode_metadata_request_v9(frame2, 1048576) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:request2-decode;",
+    }
+    summary = check(summary, "request2-correlation", request2.header.correlation_id == 1)
+    let body2 = match try kafka_decode_metadata_request_v9_body(request2.body) {
+        .Ok(v) => v,
+        .Err(_) => KafkaMetadataRequest {
+            topics: .Some([]),
+            allow_auto_topic_creation: false,
+            include_cluster_authorized_operations: false,
+            include_topic_authorized_operations: false,
+        },
+    }
+    summary = check(summary, "request2-all-topics", body2.topics is .None)
+    fake_send(conn, kafka_encode_metadata_response_v9(1, KafkaMetadataResponse {
+        throttle_time_ms: 0,
+        brokers: [KafkaBroker { node_id: 1, host: "127.0.0.1", port: 9092, rack: .None }],
+        cluster_id: .Some("fake-cluster"),
+        controller_id: 1,
+        topics: [],
+        cluster_authorized_operations: 0 - 2147483648,
+    }) ?? [])
+    summary
+}
+
+fn kafka_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns } {
+    let summary = ""
+    let config = kafka_config("127.0.0.1")
+    config.port = port
+    let client = match kafka_connect(config) {
+        .Ok(v) => v,
+        .Err(m) => return "FAIL:connect:${m};",
+    }
+    let metadata = match client.metadata(.Some(["jobs"])) {
+        .Ok(v) => v,
+        .Err(m) => {
+            client.close()
+            return "FAIL:metadata:${m};"
+        },
+    }
+    summary = check(summary, "cluster", (metadata.cluster_id ?? "") == "fake-cluster")
+    summary = check(summary, "brokers",
+        metadata.brokers.len() == 1 && metadata.brokers[0].node_id == 1
+            && metadata.brokers[0].port == 9092)
+    summary = check(summary, "topics",
+        metadata.topics.len() == 1 && metadata.topics[0].name == "jobs"
+            && metadata.topics[0].partitions.len() == 1
+            && metadata.topics[0].partitions[0].leader_id == 1)
+    let all = match client.metadata(.None) {
+        .Ok(v) => v,
+        .Err(m) => {
+            client.close()
+            return "${summary}FAIL:metadata-all:${m};"
+        },
+    }
+    summary = check(summary, "all-topics-empty", all.topics.len() == 0)
+    client.close()
+    summary
+}
+
+fn run_kafka_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let broker = fork { kafka_fake_broker(listener) }
+        let client_summary = kafka_client_script(port)
+        let broker_summary = std.tasks.Task.join_ok(move broker)
+        summaries = "client[${client_summary}]broker[${broker_summary}]"
+    }
+    summaries
+}
+
+test "kafka client metadata against fake broker" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let summaries = run_kafka_client_test()
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:topics")
+        assert summaries.contains("ok:request2-correlation")
+    }
+}
+
+// Broker that answers with the wrong correlation id: the client must
+// report the desync instead of handing back someone else's response.
+fn kafka_desync_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let conn = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept;",
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let buffer = Vec.new<u8>()
+    let _ = fake_kafka_frame(conn, mut buffer)
+    fake_send(conn, kafka_encode_metadata_response_v9(99, KafkaMetadataResponse {
+        throttle_time_ms: 0,
+        brokers: [],
+        cluster_id: .None,
+        controller_id: 0 - 1,
+        topics: [],
+        cluster_authorized_operations: 0 - 2147483648,
+    }) ?? [])
+    "ok:desync-sent;"
+}
+
+fn run_kafka_desync_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let broker = fork { kafka_desync_broker(listener) }
+        let config = kafka_config("127.0.0.1")
+        config.port = port
+        let client_summary = match kafka_connect(config) {
+            .Ok(client) => {
+                let result = match client.metadata(.None) {
+                    .Ok(_) => "FAIL:metadata-succeeded;",
+                    .Err(m) => check("", "mismatch-reported", m.contains("correlation")),
+                }
+                client.close()
+                result
+            },
+            .Err(m) => "FAIL:connect:${m};",
+        }
+        let broker_summary = std.tasks.Task.join_ok(move broker)
+        summaries = "client[${client_summary}]broker[${broker_summary}]"
+    }
+    summaries
+}
+
+test "kafka client reports correlation id mismatch" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let summaries = run_kafka_desync_test()
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:mismatch-reported")
+    }
+}

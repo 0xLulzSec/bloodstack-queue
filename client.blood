@@ -1,0 +1,832 @@
+namespace bloodstack_queue
+
+// Blocking TCP clients for AMQP 0-9-1 and Kafka, built on the wire
+// codecs in amqp.blood and kafka.blood. This is a client start, not a
+// full broker client:
+//
+// - AMQP: protocol handshake with PLAIN authentication, tune
+//   negotiation, virtual-host open, channel open/close, basic.qos,
+//   publish (with body chunking to the negotiated frame-max), consume
+//   with delivery reading, ack/nack/reject, heartbeats and a clean
+//   connection close. Broker-initiated connection/channel close is
+//   answered and reported as an error.
+// - Kafka: connect, correlation-id tracking, a generic
+//   request/response round trip, and Metadata API v9. Kafka has no
+//   connection handshake; metadata is the first real exchange.
+//
+// Not covered: TLS, SASL beyond AMQP PLAIN, AMQP exchange/queue
+// declaration, transactions and publisher confirms, Kafka ApiVersions
+// negotiation, produce/fetch and consumer groups. Reads block until a
+// full frame arrives or the peer closes; there is no read timeout yet.
+// One client is one connection used from one task at a time: methods
+// take `mut` receivers and are not internally synchronised.
+//
+// Errors are plain strings: a broker close carries its reply code and
+// text, a malformed frame is reported without a partial value, and a
+// correlation-id mismatch means the stream is desynchronised and the
+// client should be closed rather than reused.
+
+const BROKER_MAX_FRAME: u64 = 67108864
+
+// ---------- shared transport ----------
+
+fn broker_resolve(host: str, port: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let port16: u16 = port.to_u16()
+    if host == "localhost" {
+        return [std.sys.SocketAddr.localhost(port16), std.sys.SocketAddr.localhost_v6(port16)]
+    }
+    match try std.sys.SocketAddr.parse_ip(host, port16) {
+        .Ok(addr) => return [addr],
+        .Err(_) => (),
+    }
+    let addrs: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => return [] }
+    match try std.sys.SocketAddr.from_dns(addrs, port16) {
+        .Ok(resolved) => resolved,
+        .Err(_) => [],
+    }
+}
+
+fn broker_dial(host: str, port: u64, timeout_ms: u64) -> Result<std.os.Fd, str>
+    needs { std.sys.Net, std.sys.Dns }
+{
+    if host.is_empty() { return .Err("broker host is empty") }
+    if port == 0 || port > 65535 { return .Err("broker port out of range: ${port}") }
+    let addrs = broker_resolve(host, port)
+    if addrs.is_empty() { return .Err("cannot resolve ${host}") }
+    let timeout: Option<std.os.Timespec> = if timeout_ms == 0 {
+        .None
+    } else {
+        .Some(std.os.Timespec {
+            sec: (timeout_ms / 1000).to_i64(),
+            nsec: ((timeout_ms % 1000) * 1000000).to_i64(),
+        })
+    }
+    let i: u64 = 0
+    loop {
+        if i >= addrs.len() { break }
+        match try std.sys.Net.connect(addrs[i], timeout) {
+            .Ok(fd) => return .Ok(move fd),
+            .Err(_) => (),
+        }
+        i = i + 1
+    }
+    .Err("cannot connect to ${host}:${port}")
+}
+
+// Read once from the socket into buffer. False means EOF or an I/O
+// error; the caller reports which stage was waiting.
+fn broker_fill(fd: std.os.Fd, mut buffer: Vec<u8>) -> bool needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+    let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { std.sys.IoError { .. } => 0 }
+    if n == 0 { return false }
+    for b in chunk.into_vec() { buffer.push(b) }
+    true
+}
+
+fn broker_send(fd: std.os.Fd, bytes: Vec<u8>) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// ---------- AMQP client ----------
+
+pub struct AmqpConfig {
+    pub host: str
+    pub port: u64
+    pub username: str
+    pub password: str
+    pub virtual_host: str
+    // Proposals for tune negotiation; zero means no limit (heartbeat
+    // zero disables heartbeats if either side proposes it).
+    pub channel_max: u64
+    pub frame_max: u64
+    pub heartbeat_seconds: u64
+    pub connect_timeout_ms: u64
+}
+
+// Defaults for a local RabbitMQ-style broker: guest/guest on "/".
+pub fn amqp_config(host: str) -> AmqpConfig {
+    AmqpConfig {
+        host: host.clone(),
+        port: 5672,
+        username: "guest",
+        password: "guest",
+        virtual_host: "/",
+        channel_max: 2047,
+        frame_max: 131072,
+        heartbeat_seconds: 60,
+        connect_timeout_ms: 10000,
+    }
+}
+
+pub linear struct AmqpClient {
+    fd: std.os.Fd
+    buffer: Vec<u8> = []
+    pub channel_max: u64 = 0
+    pub frame_max: u64 = 0
+    pub heartbeat_seconds: u64 = 0
+    pub server_properties: Vec<AmqpField> = []
+    pub mechanisms: str = ""
+}
+
+pub struct AmqpDelivery {
+    pub channel: u64
+    pub consumer_tag: str
+    pub delivery_tag: u64
+    pub redelivered: bool
+    pub exchange: str
+    pub routing_key: str
+    pub properties: AmqpBasicProperties
+    pub body: Vec<u8>
+}
+
+// Read one frame, waiting for the rest of it to arrive. The declared
+// payload size is capped before waiting, so a hostile or desynced peer
+// cannot make the client buffer without bound.
+priv fn AmqpClient.read_frame(mut c: AmqpClient) -> Result<AmqpFrame, str> needs { std.sys.Net } {
+    loop {
+        if c.buffer.len() >= 7 {
+            let size = c.buffer[3].to_u64() * 16777216 + c.buffer[4].to_u64() * 65536
+                + c.buffer[5].to_u64() * 256 + c.buffer[6].to_u64()
+            let cap = if c.frame_max == 0 { BROKER_MAX_FRAME } else { c.frame_max }
+            if size > cap {
+                return .Err("amqp frame payload ${size} exceeds cap ${cap}")
+            }
+            if c.buffer.len() >= 7 + size + 1 {
+                let decoded = match try amqp_decode_frame(c.buffer, cap) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("malformed amqp frame from broker"),
+                }
+                c.buffer = c.buffer.slice(decoded.consumed, c.buffer.len())
+                return .Ok(decoded.frame)
+            }
+        }
+        if !broker_fill(c.fd, mut c.buffer) {
+            return .Err("connection closed while reading amqp frame")
+        }
+    }
+}
+
+// Read one method frame, skipping heartbeats. A broker-initiated
+// connection or channel close is answered with close-ok and reported.
+priv fn AmqpClient.read_method(mut c: AmqpClient) -> Result<AmqpMethod, str> needs { std.sys.Net } {
+    loop {
+        let frame = match c.read_frame() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if frame.frame_type == AMQP_FRAME_HEARTBEAT { continue }
+        if frame.frame_type != AMQP_FRAME_METHOD {
+            return .Err("expected amqp method frame, got frame type ${frame.frame_type}")
+        }
+        let method = match try amqp_decode_method(frame) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("malformed amqp method frame from broker"),
+        }
+        if method.class_id == AMQP_CLASS_CONNECTION && method.method_id == 50 {
+            let close = match try amqp_decode_connection_close(method) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("broker closed the connection"),
+            }
+            match try amqp_encode_connection_close_ok() {
+                .Ok(bytes) => { let _ = broker_send(c.fd, bytes) },
+                .Err(_) => (),
+            }
+            return .Err("broker closed the connection: ${close.reply_code} ${close.reply_text}")
+        }
+        if method.class_id == AMQP_CLASS_CHANNEL && method.method_id == 40 {
+            let close = match try amqp_decode_channel_close(method) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("broker closed channel ${method.channel}"),
+            }
+            match try amqp_encode_channel_close_ok(method.channel) {
+                .Ok(bytes) => { let _ = broker_send(c.fd, bytes) },
+                .Err(_) => (),
+            }
+            return .Err("broker closed channel ${method.channel}: ${close.reply_code} ${close.reply_text}")
+        }
+        return .Ok(method)
+    }
+}
+
+priv fn AmqpClient.send_bytes(mut c: AmqpClient, bytes: Vec<u8>, what: str) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    if broker_send(c.fd, bytes) { .Ok(true) } else { .Err("write failed during ${what}") }
+}
+
+fn amqp_has_token(list: str, token: str) -> bool {
+    for part in list.split(" ") {
+        if part == token { return true }
+    }
+    false
+}
+
+fn amqp_first_token(list: str) -> str {
+    let parts = list.split(" ")
+    if parts.is_empty() { "" } else { parts[0].clone() }
+}
+
+// Connect and run the AMQP 0-9-1 handshake: protocol header,
+// connection.start/start-ok with PLAIN, tune negotiation, and
+// connection.open for the configured virtual host.
+pub fn amqp_connect(config: AmqpConfig) -> Result<AmqpClient, str>
+    needs { std.sys.Net, std.sys.Dns }
+{
+    if config.frame_max != 0 && config.frame_max < 4096 {
+        return .Err("amqp frame_max ${config.frame_max} is below the 4096 minimum")
+    }
+    let fd = match broker_dial(config.host, config.port, config.connect_timeout_ms) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let client = AmqpClient { fd: move fd }
+    match amqp_handshake(mut client, config) {
+        .Ok(true) => .Ok(move client),
+        .Ok(false) => {
+            let AmqpClient { fd: dead, .. } = move client
+            std.sys.Net.close_quiet(move dead)
+            .Err("amqp handshake failed")
+        },
+        .Err(m) => {
+            let AmqpClient { fd: dead, .. } = move client
+            std.sys.Net.close_quiet(move dead)
+            .Err(m.clone())
+        },
+    }
+}
+
+fn amqp_handshake(mut c: AmqpClient, config: AmqpConfig) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    match c.send_bytes(amqp_protocol_header(), "protocol header") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let start_method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let start = match try amqp_decode_connection_start(start_method) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("expected connection.start from broker"),
+    }
+    if start.version_major != 0 || start.version_minor != 9 {
+        return .Err("broker speaks amqp ${start.version_major}-${start.version_minor}, not 0-9-1")
+    }
+    c.server_properties = start.server_properties.clone()
+    c.mechanisms = start.mechanisms.clone()
+    if !amqp_has_token(start.mechanisms, "PLAIN") {
+        return .Err("broker does not offer PLAIN authentication (offers: ${start.mechanisms})")
+    }
+    let locale = if amqp_has_token(start.locales, "en_US") {
+        "en_US"
+    } else {
+        amqp_first_token(start.locales)
+    }
+    let start_ok = match try amqp_encode_connection_start_ok(AmqpConnectionStartOk {
+        client_properties: [
+            amqp_field_str("product", "bloodstack-queue"),
+            amqp_field_str("version", "0.3.0"),
+        ],
+        mechanism: "PLAIN",
+        response: amqp_plain_response(config.username, config.password),
+        locale: locale,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode connection.start-ok"),
+    }
+    match c.send_bytes(start_ok, "connection.start-ok") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let tune_method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let tune = match try amqp_decode_connection_tune(tune_method) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("expected connection.tune from broker"),
+    }
+    c.channel_max = amqp_negotiate_limit(config.channel_max, tune.channel_max)
+    c.frame_max = amqp_negotiate_limit(config.frame_max, tune.frame_max)
+    c.heartbeat_seconds = amqp_negotiate_heartbeat(config.heartbeat_seconds, tune.heartbeat_seconds)
+    let tune_ok = match try amqp_encode_connection_tune_ok(AmqpConnectionTune {
+        channel_max: c.channel_max,
+        frame_max: c.frame_max,
+        heartbeat_seconds: c.heartbeat_seconds,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode connection.tune-ok"),
+    }
+    let open = match try amqp_encode_connection_open(AmqpConnectionOpen {
+        virtual_host: config.virtual_host.clone(),
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode connection.open (virtual host too long?)"),
+    }
+    match c.send_bytes(w_cat(tune_ok, open), "connection.tune-ok/open") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let open_ok_method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    match try amqp_decode_connection_open_ok(open_ok_method) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("expected connection.open-ok from broker"),
+    }
+}
+
+priv fn AmqpClient.check_channel(c: AmqpClient, channel: u64) -> Result<bool, str> {
+    if channel == 0 { return .Err("amqp channel 0 is reserved for the connection") }
+    if c.channel_max != 0 && channel > c.channel_max {
+        return .Err("amqp channel ${channel} exceeds negotiated channel-max ${c.channel_max}")
+    }
+    .Ok(true)
+}
+
+pub fn AmqpClient.open_channel(mut c: AmqpClient, channel: u64) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let bytes = match try amqp_encode_channel_open(channel) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode channel.open"),
+    }
+    match c.send_bytes(bytes, "channel.open") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if method.channel != channel {
+        return .Err("channel.open-ok arrived on channel ${method.channel}, expected ${channel}")
+    }
+    match try amqp_decode_channel_open_ok(method) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("expected channel.open-ok from broker"),
+    }
+}
+
+pub fn AmqpClient.close_channel(mut c: AmqpClient, channel: u64) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    let bytes = match try amqp_encode_channel_close(channel, AmqpClose {
+        reply_code: 200,
+        reply_text: "OK",
+        class_id: 0,
+        method_id: 0,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode channel.close"),
+    }
+    match c.send_bytes(bytes, "channel.close") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    match try amqp_decode_channel_close_ok(method) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("expected channel.close-ok from broker"),
+    }
+}
+
+pub fn AmqpClient.qos(mut c: AmqpClient, channel: u64, prefetch_count: u64) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    let bytes = match try amqp_encode_basic_qos(channel, AmqpBasicQos {
+        prefetch_size: 0,
+        prefetch_count: prefetch_count,
+        global: false,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode basic.qos"),
+    }
+    match c.send_bytes(bytes, "basic.qos") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    match try amqp_decode_basic_qos_ok(method) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("expected basic.qos-ok from broker"),
+    }
+}
+
+// Publish one message. The body is chunked into content-body frames
+// that fit the negotiated frame-max. There is no publisher-confirm
+// wait: success means the frames were written to the socket.
+pub fn AmqpClient.publish(mut c: AmqpClient, channel: u64, exchange: str, routing_key: str,
+        properties: AmqpBasicProperties, body: Vec<u8>) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let max_body = if c.frame_max == 0 { 131072 - 8 } else { c.frame_max - 8 }
+    let bytes = match try amqp_encode_publish_message(channel, AmqpBasicPublish {
+        exchange: exchange.clone(),
+        routing_key: routing_key.clone(),
+        mandatory: false,
+        immediate: false,
+    }, properties, body, max_body) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode basic.publish (exchange or routing key too long?)"),
+    }
+    c.send_bytes(bytes, "basic.publish")
+}
+
+pub fn AmqpClient.publish_text(mut c: AmqpClient, channel: u64, exchange: str,
+        routing_key: str, text: str) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    c.publish(channel, exchange, routing_key, amqp_empty_properties(), std.bytes.of_str(text))
+}
+
+// Start consuming a queue; returns the consumer tag the broker
+// confirmed (the requested tag, or a broker-generated one when empty).
+pub fn AmqpClient.consume(mut c: AmqpClient, channel: u64, queue: str,
+        consumer_tag: str, no_ack: bool) -> Result<str, str>
+    needs { std.sys.Net }
+{
+    match c.check_channel(channel) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let bytes = match try amqp_encode_basic_consume(channel, AmqpBasicConsume {
+        queue: queue.clone(),
+        consumer_tag: consumer_tag.clone(),
+        no_local: false,
+        no_ack: no_ack,
+        exclusive: false,
+        no_wait: false,
+        arguments: [],
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode basic.consume (queue or tag too long?)"),
+    }
+    match c.send_bytes(bytes, "basic.consume") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    match try amqp_decode_basic_consume_ok(method) {
+        .Ok(tag) => .Ok(tag),
+        .Err(_) => .Err("expected basic.consume-ok from broker"),
+    }
+}
+
+pub fn AmqpClient.cancel(mut c: AmqpClient, channel: u64, consumer_tag: str) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    let bytes = match try amqp_encode_basic_cancel(channel, AmqpBasicCancel {
+        consumer_tag: consumer_tag.clone(),
+        no_wait: false,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode basic.cancel"),
+    }
+    match c.send_bytes(bytes, "basic.cancel") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    match try amqp_decode_basic_cancel_ok(method) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("expected basic.cancel-ok from broker"),
+    }
+}
+
+// Read the content header and body frames that follow a deliver or
+// return method on `channel`.
+priv fn AmqpClient.read_content(mut c: AmqpClient, channel: u64)
+    -> Result<(AmqpBasicProperties, Vec<u8>), str>
+    needs { std.sys.Net }
+{
+    let header_frame = loop {
+        let frame = match c.read_frame() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if frame.frame_type == AMQP_FRAME_HEARTBEAT { continue }
+        break frame
+    }
+    if header_frame.frame_type != AMQP_FRAME_HEADER || header_frame.channel != channel {
+        return .Err("expected amqp content header on channel ${channel}")
+    }
+    let header = match try amqp_decode_content_header(header_frame) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("malformed amqp content header from broker"),
+    }
+    if header.body_size > BROKER_MAX_FRAME {
+        return .Err("amqp message body ${header.body_size} exceeds cap ${BROKER_MAX_FRAME}")
+    }
+    let body = Vec.new<u8>()
+    loop {
+        if body.len() >= header.body_size { break }
+        let frame = match c.read_frame() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if frame.frame_type == AMQP_FRAME_HEARTBEAT { continue }
+        if frame.frame_type != AMQP_FRAME_BODY || frame.channel != channel {
+            return .Err("expected amqp content body on channel ${channel}")
+        }
+        for b in frame.payload { body.push(b) }
+        if body.len() > header.body_size {
+            return .Err("amqp content body overruns declared size ${header.body_size}")
+        }
+    }
+    .Ok((header.properties, body))
+}
+
+// Wait for the next delivery on any consuming channel. A basic.return
+// (unroutable mandatory message) is consumed to keep the stream in
+// sync and reported as an error naming the reply.
+pub fn AmqpClient.next_delivery(mut c: AmqpClient) -> Result<AmqpDelivery, str>
+    needs { std.sys.Net }
+{
+    let method = match c.read_method() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if method.class_id == AMQP_CLASS_BASIC && method.method_id == 50 {
+        let returned = match try amqp_decode_basic_return(method) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("malformed basic.return from broker"),
+        }
+        match c.read_content(method.channel) {
+            .Ok(_) => (),
+            .Err(m) => return .Err(m.clone()),
+        }
+        return .Err("message returned by broker: ${returned.reply_code} ${returned.reply_text} exchange=${returned.exchange} routing_key=${returned.routing_key}")
+    }
+    let deliver = match try amqp_decode_basic_deliver(method) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("expected basic.deliver, got class ${method.class_id} method ${method.method_id}"),
+    }
+    let (properties, body) = match c.read_content(method.channel) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    .Ok(AmqpDelivery {
+        channel: method.channel,
+        consumer_tag: deliver.consumer_tag.clone(),
+        delivery_tag: deliver.delivery_tag,
+        redelivered: deliver.redelivered,
+        exchange: deliver.exchange.clone(),
+        routing_key: deliver.routing_key.clone(),
+        properties: properties,
+        body: body,
+    })
+}
+
+pub fn AmqpClient.ack(mut c: AmqpClient, channel: u64, delivery_tag: u64) -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    let bytes = match try amqp_encode_basic_ack(channel, AmqpBasicAck {
+        delivery_tag: delivery_tag,
+        multiple: false,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode basic.ack"),
+    }
+    c.send_bytes(bytes, "basic.ack")
+}
+
+pub fn AmqpClient.nack(mut c: AmqpClient, channel: u64, delivery_tag: u64, requeue: bool)
+    -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    let bytes = match try amqp_encode_basic_nack(channel, AmqpBasicNack {
+        delivery_tag: delivery_tag,
+        multiple: false,
+        requeue: requeue,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode basic.nack"),
+    }
+    c.send_bytes(bytes, "basic.nack")
+}
+
+pub fn AmqpClient.reject(mut c: AmqpClient, channel: u64, delivery_tag: u64, requeue: bool)
+    -> Result<bool, str>
+    needs { std.sys.Net }
+{
+    let bytes = match try amqp_encode_basic_reject(channel, AmqpBasicReject {
+        delivery_tag: delivery_tag,
+        requeue: requeue,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode basic.reject"),
+    }
+    c.send_bytes(bytes, "basic.reject")
+}
+
+pub fn AmqpClient.heartbeat(mut c: AmqpClient) -> Result<bool, str> needs { std.sys.Net } {
+    let bytes = match try amqp_encode_heartbeat() {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode heartbeat"),
+    }
+    c.send_bytes(bytes, "heartbeat")
+}
+
+// Send connection.close and wait for close-ok, then close the socket.
+// The socket is closed even when the exchange fails.
+pub fn AmqpClient.close(move c: AmqpClient) -> Result<bool, str> needs { std.sys.Net } {
+    let result = amqp_close_exchange(mut c)
+    let AmqpClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+    result
+}
+
+fn amqp_close_exchange(mut c: AmqpClient) -> Result<bool, str> needs { std.sys.Net } {
+    let bytes = match try amqp_encode_connection_close(AmqpClose {
+        reply_code: 200,
+        reply_text: "OK",
+        class_id: 0,
+        method_id: 0,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode connection.close"),
+    }
+    match c.send_bytes(bytes, "connection.close") {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    // A delivery may already be in flight; drain method frames until
+    // close-ok. Content frames are not expected here and are skipped
+    // only as whole frames, so a large in-flight body still drains.
+    loop {
+        let frame = match c.read_frame() {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if frame.frame_type != AMQP_FRAME_METHOD { continue }
+        let method = match try amqp_decode_method(frame) {
+            .Ok(v) => v,
+            .Err(_) => return .Err("malformed amqp method frame during close"),
+        }
+        match try amqp_decode_connection_close_ok(method) {
+            .Ok(_) => return .Ok(true),
+            .Err(_) => continue,
+        }
+    }
+}
+
+// ---------- Kafka client ----------
+
+pub struct KafkaConfig {
+    pub host: str
+    pub port: u64
+    pub client_id: Option<str>
+    pub max_response_bytes: u64
+    pub connect_timeout_ms: u64
+}
+
+pub fn kafka_config(host: str) -> KafkaConfig {
+    KafkaConfig {
+        host: host.clone(),
+        port: 9092,
+        client_id: .Some("bloodstack-queue"),
+        max_response_bytes: 16777216,
+        connect_timeout_ms: 10000,
+    }
+}
+
+pub linear struct KafkaClient {
+    fd: std.os.Fd
+    buffer: Vec<u8> = []
+    client_id: Option<str> = .None
+    max_response_bytes: u64 = 16777216
+    next_correlation_id: i64 = 0
+}
+
+// Connect to one broker. Kafka has no connection handshake, so this
+// only opens the socket; call metadata() for the first exchange. There
+// is no ApiVersions negotiation, SASL or TLS yet: the broker must
+// accept Metadata v9 (and any api version passed to request()).
+pub fn kafka_connect(config: KafkaConfig) -> Result<KafkaClient, str>
+    needs { std.sys.Net, std.sys.Dns }
+{
+    if config.max_response_bytes == 0 {
+        return .Err("kafka max_response_bytes must be positive")
+    }
+    let fd = match broker_dial(config.host, config.port, config.connect_timeout_ms) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    .Ok(KafkaClient {
+        fd: move fd,
+        client_id: config.client_id.clone(),
+        max_response_bytes: config.max_response_bytes,
+    })
+}
+
+priv fn KafkaClient.read_frame(mut c: KafkaClient) -> Result<Vec<u8>, str> needs { std.sys.Net } {
+    loop {
+        if c.buffer.len() >= 4 {
+            let size = c.buffer[0].to_u64() * 16777216 + c.buffer[1].to_u64() * 65536
+                + c.buffer[2].to_u64() * 256 + c.buffer[3].to_u64()
+            if c.buffer[0] >= 128 {
+                return .Err("kafka response has a negative frame size")
+            }
+            if size > c.max_response_bytes {
+                return .Err("kafka response size ${size} exceeds cap ${c.max_response_bytes}")
+            }
+            if c.buffer.len() >= 4 + size {
+                let frame = c.buffer.slice(0, 4 + size)
+                c.buffer = c.buffer.slice(4 + size, c.buffer.len())
+                return .Ok(frame)
+            }
+        }
+        if !broker_fill(c.fd, mut c.buffer) {
+            return .Err("connection closed while reading kafka response")
+        }
+    }
+}
+
+// One request/response round trip with correlation-id tracking.
+// `flexible` must match the api version's encoding. Returns the
+// response body for the caller to decode as that api's response.
+pub fn KafkaClient.request(mut c: KafkaClient, api_key: i64, api_version: i64,
+        flexible: bool, body: Vec<u8>) -> Result<Vec<u8>, str>
+    needs { std.sys.Net }
+{
+    let correlation_id = c.next_correlation_id
+    c.next_correlation_id = if correlation_id >= 2147483646 { 0 } else { correlation_id + 1 }
+    let bytes = match try kafka_encode_request_frame(KafkaRequestHeader {
+        api_key: api_key,
+        api_version: api_version,
+        correlation_id: correlation_id,
+        client_id: c.client_id.clone(),
+        flexible: flexible,
+    }, body) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode kafka request (api ${api_key} v${api_version})"),
+    }
+    if !broker_send(c.fd, bytes) {
+        return .Err("write failed during kafka request (api ${api_key} v${api_version})")
+    }
+    let frame = match c.read_frame() {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let decoded = match try kafka_decode_response_frame(frame, flexible, c.max_response_bytes) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("malformed kafka response frame"),
+    }
+    if decoded.correlation_id != correlation_id {
+        return .Err("kafka correlation id mismatch: sent ${correlation_id}, got ${decoded.correlation_id}; stream desynchronised, close the client")
+    }
+    .Ok(decoded.body)
+}
+
+// Metadata API v9: cluster brokers, controller and topic partitions.
+// None asks for every topic.
+pub fn KafkaClient.metadata(mut c: KafkaClient, topics: Option<Vec<str>>)
+    -> Result<KafkaMetadataResponse, str>
+    needs { std.sys.Net }
+{
+    let body = match try kafka_encode_metadata_request_v9_body(KafkaMetadataRequest {
+        topics: topics.clone(),
+        allow_auto_topic_creation: false,
+        include_cluster_authorized_operations: false,
+        include_topic_authorized_operations: false,
+    }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("cannot encode kafka metadata request"),
+    }
+    let response_body = match c.request(KAFKA_API_METADATA, 9, true, body) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    match try kafka_decode_metadata_response_v9_body(response_body) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("malformed kafka metadata v9 response body"),
+    }
+}
+
+pub fn KafkaClient.close(move c: KafkaClient) needs { std.sys.Net } {
+    let KafkaClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
