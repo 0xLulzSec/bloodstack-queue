@@ -14,7 +14,7 @@ should tolerate seeing a job more than once.
 Vendor the package and add it as a path dependency in `package.blood`, or:
 
 ```bash
-blood pkg add bloodstack_queue
+blood pkg add github:0xLulzSec/bloodstack-queue@v0.1.0 --name bloodstack_queue
 ```
 
 ## Quick start

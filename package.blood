@@ -1,6 +1,9 @@
+/// Persistent job queue in pure Blood with leases, exponential-backoff retry, dead-lettering, and delayed jobs.
 Package {
     name: "bloodstack_queue"
     version: "0.1.0"
+    toolchain: "0.0.28"
     entry: "bloodstack_queue.main"
     caps: [.Fs, .Stdio]
+    deps: []
 }
