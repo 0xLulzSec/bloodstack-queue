@@ -15,7 +15,7 @@ namespace bloodstack_queue
 // deadline, and each exchange runs under a named 15s with_timeout
 // deadline: a wedged broker or client fails as FAIL:deadline-<test>
 // instead of hanging the suite. Capability surface: the package
-// declares test_caps [.Scheduler, .Net]; there is no .Dns capability
+// declares test_caps [.Fs, .Net, .Scheduler, .Clock]; there is no .Dns capability
 // in Blood 0.0.28 (valid: Fs, Net, Process, Env, Stdio, Tty, Clock,
 // Random, Db, Scheduler), so Net covers the loopback dial and
 // Scheduler covers PoolTasks. No retry, no skip, no continue-on-error.
@@ -239,7 +239,7 @@ fn amqp_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     summary
 }
 
-fn amqp_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns } {
+fn amqp_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let summary = ""
     let config = amqp_config("127.0.0.1")
     config.port = port
@@ -288,7 +288,7 @@ fn amqp_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns } {
     summary
 }
 
-fn run_amqp_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+fn run_amqp_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     let listener = match try std.sys.Net.listen(
         std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
         .Ok(v) => v,
@@ -310,7 +310,7 @@ fn run_amqp_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tas
 }
 
 test "amqp client handshake publish consume against fake broker" {
-    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let summaries = try { with_timeout(std.time.seconds(15)) { run_amqp_client_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-fake-broker;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:publish-chunked")
@@ -356,7 +356,7 @@ fn amqp_refusing_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     check(summary, "close-ok-answered", answered)
 }
 
-fn run_amqp_refused_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+fn run_amqp_refused_test() -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     let listener = match try std.sys.Net.listen(
         std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
         .Ok(v) => v,
@@ -387,7 +387,7 @@ fn run_amqp_refused_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Ta
 }
 
 test "amqp client reports broker close during handshake" {
-    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let summaries = try { with_timeout(std.time.seconds(15)) { run_amqp_refused_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-refused;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:refused-with-code")
@@ -486,7 +486,7 @@ fn kafka_fake_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     summary
 }
 
-fn kafka_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns } {
+fn kafka_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let summary = ""
     let config = kafka_config("127.0.0.1")
     config.port = port
@@ -522,7 +522,7 @@ fn kafka_client_script(port: u64) -> str needs { std.sys.Net, std.sys.Dns } {
     summary
 }
 
-fn run_kafka_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+fn run_kafka_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     let listener = match try std.sys.Net.listen(
         std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
         .Ok(v) => v,
@@ -544,7 +544,7 @@ fn run_kafka_client_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Ta
 }
 
 test "kafka client metadata against fake broker" {
-    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let summaries = try { with_timeout(std.time.seconds(15)) { run_kafka_client_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-kafka-fake-broker;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:topics")
@@ -575,7 +575,7 @@ fn kafka_desync_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
         check(summary, "desync-sent", true)
 }
 
-fn run_kafka_desync_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+fn run_kafka_desync_test() -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     let listener = match try std.sys.Net.listen(
         std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
         .Ok(v) => v,
@@ -610,7 +610,7 @@ fn run_kafka_desync_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Ta
 }
 
 test "kafka client reports correlation id mismatch" {
-    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let summaries = try { with_timeout(std.time.seconds(15)) { run_kafka_desync_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-kafka-desync;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:mismatch-reported")
@@ -659,7 +659,7 @@ fn amqp_empty_body_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
     summary
 }
 
-fn run_amqp_empty_body_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+fn run_amqp_empty_body_test() -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     let listener = match try std.sys.Net.listen(
         std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
         .Ok(v) => v,
@@ -696,9 +696,153 @@ fn run_amqp_empty_body_test() -> str needs { std.sys.Net, std.sys.Dns, std.tasks
 }
 
 test "audit amqp empty body frame errors instead of looping" {
-    provide { std.sys.Net.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let summaries = try { with_timeout(std.time.seconds(15)) { run_amqp_empty_body_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-empty-body;" }
         assert !summaries.contains("FAIL")
         assert summaries.contains("ok:empty-body-refused")
+    }
+}
+
+test "differential amqp frame payload cap publish head and pending aggregate" {
+    // Negotiated frame-max includes the 8 overhead bytes, matching
+    // the publish chunking side; before tune the broker cap applies.
+    assert amqp_frame_payload_cap(8192) == 8184
+    assert amqp_frame_payload_cap(4096) == 4088
+    assert amqp_frame_payload_cap(0) == BROKER_MAX_FRAME
+    // Pending stash is capped in aggregate bytes, not only count.
+    assert !amqp_pending_would_exceed(0, BROKER_MAX_FRAME)
+    assert amqp_pending_would_exceed(1, BROKER_MAX_FRAME)
+    assert amqp_pending_would_exceed(0, BROKER_MAX_FRAME + 1)
+    assert !amqp_pending_would_exceed(BROKER_MAX_FRAME - 10, 10)
+    assert amqp_pending_would_exceed(BROKER_MAX_FRAME - 10, 11)
+    // A headers table that pushes the content-header frame past
+    // the negotiated frame-max is refused before sending; the same
+    // message fits an unlimited (0) frame-max, and a small message
+    // fits the small frame-max.
+    let props = amqp_empty_properties()
+    let big = ""
+    let i: u64 = 0
+    loop {
+        if i >= 9000 { break }
+        big.push("x")
+        i = i + 1
+    }
+    props.headers = .Some([amqp_field_str("big", big)])
+    let publish = AmqpBasicPublish {
+        exchange: "", routing_key: "jobs", mandatory: false, immediate: false,
+    }
+    let wire = amqp_encode_publish_message(1, publish, props,
+        std.bytes.of_str("hi"), 8184)?
+    assert !amqp_publish_head_fits(wire, 8192)
+    assert amqp_publish_head_fits(wire, 0)
+    let small = amqp_encode_publish_message(1, publish,
+        amqp_empty_properties(), std.bytes.of_str("hi"), 8184)?
+    assert amqp_publish_head_fits(small, 8192)
+}
+
+// Giant config is refused before dialing (port 1 is closed: a dial
+// would report cannot-connect, not the config error).
+test "differential giant amqp and kafka config refused before dial" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let c1 = amqp_config("127.0.0.1")
+        c1.port = 1
+        c1.frame_max = 4294967295
+        let r1 = match amqp_connect(c1) { .Ok(c) => { let _ = AmqpClient.close(move c); "" }, .Err(m) => m }
+        assert r1.contains("frame_max")
+        let c2 = amqp_config("127.0.0.1")
+        c2.port = 1
+        c2.channel_max = 18446744073709551615
+        let r2 = match amqp_connect(c2) { .Ok(c) => { let _ = AmqpClient.close(move c); "" }, .Err(m) => m }
+        assert r2.contains("channel_max")
+        let c3 = amqp_config("127.0.0.1")
+        c3.port = 1
+        c3.heartbeat_seconds = 70000
+        let r3 = match amqp_connect(c3) { .Ok(c) => { let _ = AmqpClient.close(move c); "" }, .Err(m) => m }
+        assert r3.contains("heartbeat_seconds")
+        let k1 = kafka_config("127.0.0.1")
+        k1.port = 1
+        k1.max_response_bytes = 18446744073709551615
+        let r4 = match kafka_connect(k1) { .Ok(c) => { KafkaClient.close(move c); "" }, .Err(m) => m }
+        assert r4.contains("max_response_bytes")
+    }
+}
+
+// Broker completes the handshake (heartbeat 1s) then goes silent:
+// awaiting channel.open-ok must fail with the heartbeat timeout,
+// not hang. The broker just reads until the client gives up and
+// closes, so on old code this test dies on its 15s deadline.
+fn amqp_silent_broker(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let summary = ""
+    let conn = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept;",
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let buffer = Vec.new<u8>()
+    let _ = fake_read_exact(conn, mut buffer, 8)
+    summary = fake_send_checked(summary, "connection-start", conn, amqp_encode_connection_start(0, AmqpConnectionStart {
+        version_major: 0,
+        version_minor: 9,
+        server_properties: [],
+        mechanisms: "PLAIN",
+        locales: "en_US",
+    }) ?? [])
+    let _ = fake_amqp_method(conn, mut buffer)
+    summary = fake_send_checked(summary, "connection-tune", conn, amqp_encode_connection_tune(AmqpConnectionTune {
+        channel_max: 16,
+        frame_max: 8192,
+        heartbeat_seconds: 1,
+    }) ?? [])
+    let _ = fake_amqp_method(conn, mut buffer)
+    let _ = fake_amqp_method(conn, mut buffer)
+    summary = fake_send_checked(summary, "connection-open-ok", conn, amqp_encode_connection_open_ok() ?? [])
+    // Silence: read the channel.open, answer nothing, wait for the
+    // client to time out and close (then the connection.close).
+    let _ = fake_amqp_method(conn, mut buffer)
+    let _ = fake_amqp_method(conn, mut buffer)
+    check(summary, "silent-broker-done", true)
+}
+
+fn run_amqp_silent_test() -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let broker = fork { amqp_silent_broker(listener) }
+        let config = amqp_config("127.0.0.1")
+        config.port = port
+        config.connect_timeout_ms = 1000
+        config.heartbeat_seconds = 1
+        let client_summary = match amqp_connect(config) {
+            .Ok(client) => {
+                let opened = match client.open_channel(1) {
+                    .Ok(_) => "FAIL:open-succeeded;",
+                    .Err(m) => check("", "heartbeat-timeout", m.contains("timed out")),
+                }
+                let _ = client.close()
+                opened
+            },
+            .Err(m) => "FAIL:connect:${m};",
+        }
+        let broker_summary = std.tasks.Task.join_ok(move broker)
+        summaries = "client[${client_summary}]broker[${broker_summary}]"
+    }
+    summaries
+}
+
+test "differential silent broker hits heartbeat timeout" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let summaries = try { with_timeout(std.time.seconds(15)) { run_amqp_silent_test() } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-silent;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:heartbeat-timeout")
+        assert summaries.contains("ok:silent-broker-done")
     }
 }
