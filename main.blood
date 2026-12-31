@@ -1,6 +1,0 @@
-namespace bloodstack_queue
-
-// The runnable example lives in examples/ (workspace member). This
-// file remains only so older checkouts that still carry a root
-// main.blood converge on a harmless module instead of a stale
-// example program; it is not part of the library API.
