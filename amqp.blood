@@ -509,12 +509,7 @@ pub struct AmqpConnectionStartOk {
 }
 
 pub fn amqp_plain_response(user: str, password: str) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_byte(0)
-    b.push_str(user)
-    b.push_byte(0)
-    b.push_str(password)
-    b.to_str() ?? ""
+    "\u{0}${user}\u{0}${password}"
 }
 
 pub fn amqp_encode_connection_start_ok(s: AmqpConnectionStartOk) -> Vec<u8> fails { std.Malformed } {

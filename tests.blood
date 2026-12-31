@@ -2198,3 +2198,110 @@ test "audit fail after clock jump and rollback is not stale" {
         assert due is .None || (due ?? q.jobs[0].clone()).id != id
     }
 }
+
+test "hardening backoff zero base huge attempt terminates" {
+    assert backoff_ms(0, 60000, 18446744073709551615) == 0
+    assert backoff_ms(0, 0, 18446744073709551615) == 0
+    assert backoff_ms(100, 60000, 18446744073709551615) == 60000
+    assert backoff_ms(100, 10000, 3) == 400
+}
+
+test "hardening work and recover at max refused" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue_with_lease(0, 1000)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        let refused = try {
+            let _ = q.recover_expired_leases(18446744073709551615)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        assert q.leased_count() == 1
+        // Positive edge: recovery at the deadline still works and
+        // the job is due at that same instant, live and reopened.
+        assert q.recover_expired_leases(1000)? == 1
+        let again = q.dequeue(1000)?
+        assert (again ?? q.jobs[0].clone()).id == id
+        assert (again ?? q.jobs[0].clone()).lease_token != token
+        let handled: u64 = 0
+        let refused2 = try {
+            let _ = q.work(18446744073709551615, 10, { job =>
+                handled = handled + 1
+                ""
+            })?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused2
+        assert handled == 0
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.pending_count() == 1
+    }
+}
+
+test "hardening near max clock does not poison fail retry" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_with("q.wal", 100, 10000)?
+        let id = q.enqueue("flaky", "x", 5, 0)?
+        let leased = q.dequeue_with_lease(1000, 30000)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        // One absurd far-future reading observed by another op.
+        let _ = q.enqueue("other", "y", 1, 18446744073709551614)?
+        assert q.fail(id, token, 2000, "boom")? is .Retrying
+        // Retry is bounded by lease deadline + backoff (31100),
+        // not stranded near u64::MAX.
+        assert q.dequeue(31099)? is .None
+        let retry = q.dequeue(31100)?
+        assert (retry ?? q.jobs[0].clone()).id == id
+    }
+}
+
+test "hardening multi record cap failure commits no prefix" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.recover_leases = false
+        let q = Queue.open_with_options("q.wal", options)?
+        let _ = q.enqueue("a", "1", 3, 0)?
+        let _ = q.enqueue("b", "2", 3, 0)?
+        let _ = q.dequeue_with_lease(0, 1000)?
+        let _ = q.dequeue_with_lease(0, 1000)?
+        assert q.leased_count() == 2
+        // Room for roughly one V record, not both: recovery must
+        // refuse before writing either, not commit a prefix.
+        q.max_wal_bytes = q.log.len() + 40
+        let refused = try {
+            let _ = q.recover_expired_leases(2000)?; false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        assert q.leased_count() == 2
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.leased_count() == 2
+        // Positive edge: with room, both recover together.
+        q.max_wal_bytes = 0
+        assert q.recover_expired_leases(2000)? == 2
+        assert q.leased_count() == 0
+    }
+}
+
+test "hardening idempotency key cap bounds tombstones" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.recover_leases = false
+        options.max_idempotency_keys = 2
+        let q = Queue.open_with_options("q.wal", options)?
+        let a = q.enqueue_idempotent("email", "a@x", 1, 0, "k1")?
+        let _ = q.enqueue_idempotent("email", "b@x", 1, 0, "k2")?
+        // Retry of a retained key still deduplicates at the cap.
+        assert q.enqueue_idempotent("email", "a@x", 1, 0, "k1")? == a
+        let refused = try {
+            let _ = q.enqueue_idempotent("email", "c@x", 1, 0, "k3")?
+            false
+        } catch { std.Malformed{..} => true, _ => ? }
+        assert refused
+        assert q.pending_count() == 2
+        // Forgetting a terminal key frees a slot.
+        let leased = q.dequeue(0)?
+        assert q.ack(a, (leased ?? q.jobs[0].clone()).lease_token, 0)?
+        assert q.forget_idempotency_key("k1")?
+        let _ = q.enqueue_idempotent("email", "c@x", 1, 0, "k3")?
+        assert q.pending_count() == 2
+    }
+}

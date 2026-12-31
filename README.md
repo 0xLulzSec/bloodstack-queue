@@ -92,7 +92,7 @@ if leased is .Some(job) {
 | `Queue.open_with(path, base_ms, max_ms)` | Same, with custom backoff base and cap. An empty path gives a volatile in-memory queue. |
 | `Queue.open_shared(path)` | Open for sharing one WAL between writers: unacked leases stay leased under their token and deadline. |
 | `Queue.open_exclusive(path) -> ExclusiveQueue` | Single-owner mode: hold the WAL file lock for the value's whole lifetime. `ExclusiveQueue.close(move owner)` releases it and returns the plain `Queue`. Same job operations as `Queue`. |
-| `Queue.open_with_options(path, options)` / `Queue.open_exclusive_with_options(path, options)` | All knobs at once (`QueueOptions` from `queue_options()`: backoff, `durable`, `recover_leases`, `lease_timeout_ms`). |
+| `Queue.open_with_options(path, options)` / `Queue.open_exclusive_with_options(path, options)` | All knobs at once (`QueueOptions` from `queue_options()`: backoff, `durable`, `recover_leases`, `lease_timeout_ms`, `max_wal_bytes`, `max_idempotency_keys`). |
 | `Queue.open_durable(path)` / `Queue.open_with_durable(path, base_ms, max_ms)` | Compatibility aliases: flushing every record is now the default everywhere. |
 | `Queue.repair_quarantine(path) -> u64` | Operator repair after a corrupt replay: quarantine the invalid suffix, truncate the WAL to its valid prefix, return the quarantined byte count. |
 | `q.reload()` | Refresh this instance's snapshot from the WAL, picking up other writers' changes. |
@@ -201,7 +201,10 @@ id, retrying with the same key returns that id instead of creating
 a duplicate. Keys survive restart and compaction as tombstones and
 are retained until `forget_idempotency_key` drops a terminal
 job's key (done, dead-lettered, or compacted away), so unbounded
-key minting needs a forget policy. Forgetting is the end of the
+key minting needs a forget policy; as a backstop, retained keys are
+capped by `max_idempotency_keys` in options (default 100000, 0 selects
+the default): a new distinct key past the cap is `std.Malformed`, while
+retries of retained keys still deduplicate and forgetting frees slots. Forgetting is the end of the
 dedup window: a producer retry after the forget creates a new
 job, so forget only once retries are impossible. Delivery to handlers
 remains at-least-once; idempotency keys deduplicate enqueue, not
@@ -396,10 +399,10 @@ Honest limits of the current design:
 
 - One WAL file on one filesystem: no replication, no failover, and
   replay/refresh cost grows with log size between compactions.
-- Flushing covers the WAL file's contents. Creating the WAL or
-  quarantine file also needs its directory entry to reach stable
-  storage, which this package does not flush explicitly; a power loss
-  at exactly that moment can lose a just-created file.
+- Flushing covers the WAL file's contents, and the append that
+  creates the WAL also flushes the parent directory so the WAL and
+  lock-sidecar entries reach stable storage. Compaction/quarantine
+  replacements flush their directory via the atomic-write path.
 - Deadlines trust the caller's `now_ms`. Clock skew between writers,
   or a caller passing the wrong epoch, can expire leases early or
   late; fencing still prevents a stale holder from settling a
@@ -508,12 +511,15 @@ flexible and picks versions both sides support.
 
 Blocking TCP clients built on the codecs. One client is one connection
 used from one task at a time; methods return `Result<_, str>` and need
-`std.sys.Net` plus `std.sys.Dns`. Errors are plain strings — a broker
+`std.sys.Net`, `std.sys.Dns` and `std.sys.Clock` (for read deadlines). Errors are plain strings — a broker
 close carries its reply code and text, and a Kafka correlation-id
 mismatch means the stream is desynchronised and the client should be
-closed rather than reused. Reads block until a full frame arrives or the
-peer closes; there is a connect timeout but no read timeout yet, and no
-TLS. Frame and response sizes are capped before buffering.
+closed rather than reused. Every frame read/write is bounded by
+`read_timeout_ms` (default 120s, 0 selects the default, over 1h refused
+at connect): a silent or trickling peer fails with a timeout instead of
+hanging, and a heartbeat/frame flood while awaiting a method, content
+or close-ok is refused after 10000 idle frames. There is no TLS. Frame
+and response sizes are capped before buffering.
 
 ### AMQP client
 
@@ -541,7 +547,7 @@ answered with close-ok and reported with its reply code and text.
 
 | Call | Meaning |
 |---|---|
-| `amqp_config(host)` | Defaults: port 5672, guest/guest, vhost `/`, channel-max 2047, frame-max 131072, heartbeat 60s, 10s connect timeout. Edit fields before connecting. |
+| `amqp_config(host)` | Defaults: port 5672, guest/guest, vhost `/`, channel-max 2047, frame-max 131072, heartbeat 60s, 10s connect timeout, 120s read timeout. Edit fields before connecting. |
 | `amqp_connect(config) -> Result<AmqpClient, str>` | Dial and handshake. |
 | `client.open_channel(n)` / `client.close_channel(n)` | Channel lifecycle; `n` is checked against the negotiated channel-max. |
 | `client.qos(channel, prefetch_count)` | basic.qos. |
@@ -574,7 +580,7 @@ negotiation, SASL or TLS yet: the broker must accept Metadata v9, and
 
 | Call | Meaning |
 |---|---|
-| `kafka_config(host)` | Defaults: port 9092, client id `bloodstack-queue`, 16 MiB response cap, 10s connect timeout. |
+| `kafka_config(host)` | Defaults: port 9092, client id `bloodstack-queue`, 16 MiB response cap, 10s connect timeout, 120s read timeout. |
 | `kafka_connect(config) -> Result<KafkaClient, str>` | Dial one broker. |
 | `client.metadata(topics) -> Result<KafkaMetadataResponse, str>` | Metadata v9; `None` asks for every topic. |
 | `client.request(api_key, api_version, flexible, body) -> Result<Vec<u8>, str>` | One round trip with correlation-id assignment and verification; returns the response body to decode as that api's response. |

@@ -24,12 +24,12 @@ fn unhex(s: str) -> Vec<u8> {
 
 fn to_hex(data: Vec<u8>) -> str {
     let digits = "0123456789abcdef"
-    let out = ""
+    let buf = std.bytes.Bytes.new()
     for b in data {
-        out.push(digits[b.to_u64() / 16..b.to_u64() / 16 + 1])
-        out.push(digits[b.to_u64() % 16..b.to_u64() % 16 + 1])
+        buf.push_byte(digits.byte(b.to_u64() / 16))
+        buf.push_byte(digits.byte(b.to_u64() % 16))
     }
-    out
+    match try buf.to_str() { .Ok(t) => t, .Err(_) => "invalid-hex" }
 }
 
 fn amqp_method_of(hex: str) -> AmqpMethod fails { std.Malformed } {
