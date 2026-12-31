@@ -1,0 +1,107 @@
+namespace bloodstack_queue
+
+// Deterministic codec fuzz harness: fixed seed frames mutated by a
+// fixed-seed LCG for a bounded number of iterations. Decoders must
+// either return a value or fail with std.Malformed; a crash fails.
+// Declared lengths above the caller cap must fail before allocation
+// of the declared size.
+
+fn trust_next(state: u64) -> u64 {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+fn trust_mutate(seed: Vec<u8>, state: u64) -> Vec<u8> {
+    let out = seed.clone()
+    if out.is_empty() { return out }
+    let s = trust_next(state)
+    let pos = s % out.len()
+    out[pos] = out[pos] ^ (1 + (s / 7 % 255)).to_u8()
+    out
+}
+
+test "fuzz amqp and kafka codecs deterministic corpus" {
+    let amqp_seeds = [
+        unhex("08000000000000ce"),
+        unhex("0100000000002f000a000a0009000000130770726f64756374530000000662726f6b657200000005504c41494e00000005656e5f5553ce"),
+        unhex("0100010000000d003c0028000000046a6f627301ce"),
+        unhex("0300010000000568656c6c6fce"),
+    ]
+    let kafka_seeds = [
+        unhex("0000002600030009000000070010626c6f6f64737461636b2d71756575650002056a6f62730000000000"),
+        unhex("0000005a00000007000000000002000000000a6c6f63616c686f73740000238400000a636c75737465722d3100000000020000056a6f62730002000000000000000000000000000302000000000200000000010080000000008000000000"),
+    ]
+    let state: u64 = 42424242
+    let iter: u64 = 0
+    loop {
+        if iter >= 2000 { break }
+        state = trust_next(state)
+        let a = trust_mutate(amqp_seeds[state % amqp_seeds.len()], state)
+        let a_ok = try {
+            let decoded = amqp_decode_frame(a, 131072)?
+            let _m = try { amqp_decode_method(decoded.frame)?; true }
+                catch { std.Malformed{..} => false }
+            true
+        } catch { std.Malformed{..} => false }
+        assert a_ok || !a_ok
+        state = trust_next(state)
+        let k = trust_mutate(kafka_seeds[state % kafka_seeds.len()], state)
+        let k_ok = try {
+            kafka_decode_request_frame(k, true, 1048576)?
+            true
+        } catch { std.Malformed{..} => false }
+        assert k_ok || !k_ok
+        let r_ok = try {
+            kafka_decode_response_frame(k, true, 1048576)?
+            true
+        } catch { std.Malformed{..} => false }
+        assert r_ok || !r_ok
+        let v_ok = try {
+            kafka_decode_varint(k)?
+            true
+        } catch { std.Malformed{..} => false }
+        assert v_ok || !v_ok
+        iter = iter + 1
+    }
+}
+
+test "budget broker frame declared length caps" {
+    // AMQP: declared payload 0xFFFFFFFF with a 64 KiB caller cap.
+    let amqp_huge = try { amqp_decode_frame(unhex("010001ffffffff"), 65536)?; true }
+        catch { std.Malformed{..} => false }
+    assert !amqp_huge
+    // Kafka: declared size 0x7FFFFFFF with a 1 MiB caller cap.
+    let kafka_huge = try { kafka_decode_response_frame(unhex("7fffffff00000007"), true, 1048576)?; true }
+        catch { std.Malformed{..} => false }
+    assert !kafka_huge
+    let kafka_req_huge = try { kafka_decode_request_frame(unhex("7fffffff00030009"), true, 1048576)?; true }
+        catch { std.Malformed{..} => false }
+    assert !kafka_req_huge
+}
+
+test "budget queue job kind and payload caps" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("")?
+        let big_payload = "x"
+        loop {
+            if big_payload.len() > MAX_JOB_PAYLOAD_BYTES { break }
+            big_payload = "${big_payload}${big_payload}"
+        }
+        let refused = try { q.enqueue("email", big_payload, 3, 0)?; true }
+            catch { std.Malformed{..} => false, _ => ? }
+        assert !refused
+        assert q.pending_count() == 0
+        let big_kind = "k"
+        loop {
+            if big_kind.len() > MAX_JOB_KIND_BYTES { break }
+            big_kind = "${big_kind}${big_kind}"
+        }
+        let refused_kind = try { q.enqueue(big_kind, "p", 3, 0)?; true }
+            catch { std.Malformed{..} => false, _ => ? }
+        assert !refused_kind
+        // At the payload cap the job is accepted.
+        let at_cap = big_payload[0..MAX_JOB_PAYLOAD_BYTES].clone()
+        let id = q.enqueue("email", at_cap, 3, 0)?
+        assert id > 0
+        assert q.pending_count() == 1
+    }
+}

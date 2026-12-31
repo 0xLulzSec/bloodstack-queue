@@ -34,12 +34,15 @@ test "ack completes and is not repeated" {
     provide { std.sys.MemFs } {
         let q = Queue.open("q.wal")?
         let id = q.enqueue("email", "a@example.com", 3, 0)?
-        let _ = q.dequeue(0)?
+        let leased = q.dequeue(0)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        assert token != 0
+        assert (leased ?? q.jobs[0].clone()).lease_deadline_ms > 0
         assert q.leased_count() == 1
-        assert q.ack(id)?
+        assert q.ack(id, token, 0)?
         assert q.pending_count() == 0
-        assert !q.ack(id)?
-        assert !q.ack(9999)?
+        assert !q.ack(id, token, 0)?
+        assert !q.ack(9999, token, 0)?
         assert q.dequeue(0)? is .None
     }
 }
@@ -48,13 +51,13 @@ test "fail retries with exponential backoff" {
     provide { std.sys.MemFs } {
         let q = Queue.open_with("q.wal", 100, 10000)?
         let id = q.enqueue("flaky", "x", 5, 0)?
-        let _ = q.dequeue(0)?
-        assert q.fail(id, 0, "boom")? is .Retrying
+        let first_lease = q.dequeue(0)?
+        assert q.fail(id, (first_lease ?? q.jobs[0].clone()).lease_token, 0, "boom")? is .Retrying
         assert q.dequeue(99)? is .None
         let again = q.dequeue(100)?
         assert (again ?? q.jobs[0].clone()).attempts == 2
         assert (again ?? q.jobs[0].clone()).last_error == "boom"
-        assert q.fail(id, 100, "boom again")? is .Retrying
+        assert q.fail(id, (again ?? q.jobs[0].clone()).lease_token, 100, "boom again")? is .Retrying
         assert q.dequeue(299)? is .None
         assert q.dequeue(300)? is .Some(_)
     }
@@ -72,16 +75,17 @@ test "dead letter after max attempts, then requeue" {
     provide { std.sys.MemFs } {
         let q = Queue.open_with("q.wal", 10, 100)?
         let id = q.enqueue("bad", "x", 2, 0)?
-        let _ = q.dequeue(0)?
-        assert q.fail(id, 0, "first")? is .Retrying
-        let _ = q.dequeue(10)?
-        assert q.fail(id, 10, "second")? is .DeadLettered
+        let first_lease = q.dequeue(0)?
+        assert q.fail(id, (first_lease ?? q.jobs[0].clone()).lease_token, 0, "first")? is .Retrying
+        let second_lease = q.dequeue(10)?
+        assert q.fail(id, (second_lease ?? q.jobs[0].clone()).lease_token, 10, "second")? is .DeadLettered
         assert q.pending_count() == 0
         let dead = q.dead_letters()
         assert dead.len() == 1
         assert dead[0].last_error == "second"
         assert dead[0].attempts == 2
-        assert q.fail(id, 20, "third")? is .Unknown
+        assert q.fail(id, (second_lease ?? q.jobs[0].clone()).lease_token, 20, "third")? is .IllegalTransition
+        assert q.fail(9999, 1, 20, "ghost")? is .Unknown
         assert q.requeue_dead(id, 20)?
         let revived = q.dequeue(20)?
         assert (revived ?? q.jobs[0].clone()).attempts == 1
@@ -94,8 +98,8 @@ test "state survives reopen and ids are not reused" {
         let q = Queue.open("q.wal")?
         let a = q.enqueue("email", "a@example.com", 3, 0)?
         let b = q.enqueue("email", "b@example.com", 3, 0)?
-        let _ = q.dequeue(0)?
-        assert q.ack(a)?
+        let leased = q.dequeue(0)?
+        assert q.ack(a, (leased ?? q.jobs[0].clone()).lease_token, 0)?
         let reopened = Queue.open("q.wal")?
         assert reopened.pending_count() == 1
         let c = reopened.enqueue("email", "c@example.com", 3, 0)?
@@ -118,7 +122,11 @@ test "crash recovery redelivers unacked lease" {
         let redelivered = recovered.dequeue(0)?
         assert (redelivered ?? recovered.jobs[0].clone()).id == id
         assert (redelivered ?? recovered.jobs[0].clone()).attempts == 2
-        assert recovered.ack(id)?
+        // The crashed holder's token no longer settles the job.
+        assert !recovered.ack(id, (leased ?? q.jobs[0].clone()).lease_token, 0)?
+        assert (redelivered ?? recovered.jobs[0].clone()).lease_token
+            > (leased ?? q.jobs[0].clone()).lease_token
+        assert recovered.ack(id, (redelivered ?? recovered.jobs[0].clone()).lease_token, 0)?
         let again = Queue.open("q.wal")?
         assert again.pending_count() == 0
     }
@@ -134,6 +142,9 @@ test "torn final record is dropped on recovery" {
         std.sys.write_text("q.wal", "${log}E\t3\temail\tpartial")?
         let recovered = Queue.open("q.wal")?
         assert recovered.pending_count() == 2
+        // Not silent: the torn bytes are quarantined and reported.
+        assert recovered.quarantined_bytes() > 0
+        assert std.sys.Fs.read_text("q.wal.quarantine")? == "E\t3\temail\tpartial"
         // The torn tail is truncated, so new appends stay readable.
         let c = recovered.enqueue("email", "c@example.com", 3, 0)?
         let again = Queue.open("q.wal")?
@@ -142,14 +153,34 @@ test "torn final record is dropped on recovery" {
     }
 }
 
-test "corrupt record stops replay at that point" {
+test "corrupt record fails replay explicitly and quarantines" {
     provide { std.sys.MemFs } {
         let q = Queue.open("q.wal")?
         let _ = q.enqueue("email", "a@example.com", 3, 0)?
         let log = std.sys.Fs.read_text("q.wal")?
-        std.sys.write_text("q.wal", "${log}E\t2\temail\tb@example.com\t3\t0\t#1\n")?
+        let bad = "E\t2\temail\tb@example.com\t3\t0\t#1\n"
+        std.sys.write_text("q.wal", "${log}${bad}")?
+        // A complete record with a bad checksum is corruption, not a
+        // torn write: open refuses, the WAL is left untouched, and
+        // the bad suffix is preserved in the quarantine file.
+        let refused = try {
+            let _ = Queue.open("q.wal")?
+            false
+        } catch {
+            std.Malformed { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert std.sys.Fs.read_text("q.wal")? == "${log}${bad}"
+        assert std.sys.Fs.read_text("q.wal.quarantine")? == bad
+        // Explicit operator repair truncates to the valid prefix.
+        assert Queue.repair_quarantine("q.wal")? == bad.len()
+        assert Queue.repair_quarantine("q.wal")? == 0
         let recovered = Queue.open("q.wal")?
         assert recovered.pending_count() == 1
+        assert recovered.quarantined_bytes() == 0
+        let id = recovered.enqueue("email", "b@example.com", 3, 0)?
+        assert id == 2
     }
 }
 
@@ -203,10 +234,10 @@ test "compaction preserves live state across reopen" {
         let a = q.enqueue("email", "a@example.com", 3, 0)?
         let b = q.enqueue("bad", "x", 1, 0)?
         let _ = q.enqueue_at("report", "weekly", 3, 9000)?
-        let _ = q.dequeue(0)?
-        assert q.ack(a)?
-        let _ = q.dequeue(0)?
-        assert q.fail(b, 0, "nope")? is .DeadLettered
+        let first_lease = q.dequeue(0)?
+        assert q.ack(a, (first_lease ?? q.jobs[0].clone()).lease_token, 0)?
+        let second_lease = q.dequeue(0)?
+        assert q.fail(b, (second_lease ?? q.jobs[0].clone()).lease_token, 0, "nope")? is .DeadLettered
         q.compact()?
         let reopened = Queue.open_with("q.wal", 10, 100)?
         assert reopened.pending_count() == 1
@@ -250,10 +281,15 @@ test "two writers share one wal without losing jobs or ids" {
         let leased_b = b.dequeue(0)?
         assert (leased_a ?? a.jobs[0].clone()).id == a1
         assert (leased_b ?? b.jobs[0].clone()).id == b1
-        assert a.ack(a1)?
-        // B sees A's ack after refresh: acking again is a no-op.
-        assert !b.ack(a1)?
-        assert b.ack(b1)?
+        let token_a = (leased_a ?? a.jobs[0].clone()).lease_token
+        let token_b = (leased_b ?? b.jobs[0].clone()).lease_token
+        assert token_a != token_b
+        // B cannot settle A's lease, even knowing the job id.
+        assert !b.ack(a1, token_b, 0)?
+        assert a.ack(a1, token_a, 0)?
+        // B sees A's ack after refresh: acking again is rejected.
+        assert !b.ack(a1, token_a, 0)?
+        assert b.ack(b1, token_b, 0)?
         let reopened = Queue.open("q.wal")?
         assert reopened.pending_count() == 2
         let next = reopened.dequeue(0)?
@@ -270,7 +306,7 @@ test "writer sees other writer jobs on next operation" {
         assert a.pending_count() == 0
         let job = a.dequeue(0)?
         assert (job ?? a.jobs[0].clone()).payload == "from-b@example.com"
-        assert a.ack((job ?? a.jobs[0].clone()).id)?
+        assert a.ack((job ?? a.jobs[0].clone()).id, (job ?? a.jobs[0].clone()).lease_token, 0)?
         b.reload()?
         assert b.pending_count() == 0
     }
@@ -300,8 +336,8 @@ test "compact by one writer does not lose other writer jobs" {
         let a = Queue.open("q.wal")?
         let b = Queue.open("q.wal")?
         let a1 = a.enqueue("email", "a1@example.com", 3, 0)?
-        let _ = a.dequeue(0)?
-        assert a.ack(a1)?
+        let leased = a.dequeue(0)?
+        assert a.ack(a1, (leased ?? a.jobs[0].clone()).lease_token, 0)?
         let b1 = b.enqueue("email", "b1@example.com", 3, 0)?
         // A compacts from a stale snapshot; refresh under the lock must
         // keep B's job in the snapshot.
@@ -344,6 +380,8 @@ test "torn tail is truncated from the file on open" {
         std.sys.write_text("q.wal", "${valid}E\t2\temail\tpartial")?
         let recovered = Queue.open("q.wal")?
         assert recovered.pending_count() == 1
+        assert recovered.quarantined_bytes() > 0
+        assert std.sys.Fs.exists("q.wal.quarantine")?
         // The file itself is repaired, not just the in-memory view.
         assert std.sys.Fs.read_text("q.wal")? == valid
         let other = Queue.open("q.wal")?
@@ -381,8 +419,19 @@ test "crash during another writer append is repaired on refresh" {
         // Simulate B crashing mid-append: torn bytes after A's record.
         let log = std.sys.Fs.read_text("q.wal")?
         std.sys.write_text("q.wal", "${log}E\t2\temail\ttorn")?
-        // A's next operation refreshes, truncates the torn tail, and its
-        // own record stays readable.
+        // A's next operation refreshes, finds the torn tail,
+        // quarantines and truncates it, and reports the failure
+        // instead of absorbing it quietly. Retrying then succeeds
+        // and the new record stays readable.
+        let reported = try {
+            let _ = a.enqueue("email", "b@example.com", 3, 0)?
+            false
+        } catch {
+            std.Malformed { .. } => true
+            _ => ?
+        }
+        assert reported
+        assert a.quarantined_bytes() > 0
         let id = a.enqueue("email", "b@example.com", 3, 0)?
         assert id == 2
         let reopened = Queue.open("q.wal")?
@@ -404,6 +453,7 @@ test "queue operation takes the wal file lock" {
             false
         } catch {
             std.sys.IoError { .. } => true
+            _ => ?
         }
         assert blocked
     }
@@ -418,31 +468,38 @@ test "durable queue flushes and recovers like the default" {
         assert recovered.pending_count() == 1
         let again = recovered.dequeue(0)?
         assert (again ?? recovered.jobs[0].clone()).id == id
-        assert recovered.ack(id)?
+        assert recovered.ack(id, (again ?? recovered.jobs[0].clone()).lease_token, 0)?
         recovered.compact()?
         let reopened = Queue.open("q.wal")?
         assert reopened.pending_count() == 0
     }
 }
 
-test "shared open does not steal leases and recover_leases releases them" {
+test "shared open does not steal leases and expired recovery releases them" {
     provide { std.sys.MemFs } {
         let a = Queue.open_shared("q.wal")?
         let id = a.enqueue("email", "a@example.com", 3, 0)?
-        let _ = a.dequeue(0)?
-        // A second writer starting now must not redeliver A's lease.
+        let leased = a.dequeue_with_lease(0, 100)?
+        // A second writer starting now must not redeliver A's lease,
+        // and recovery must not touch a lease still within deadline.
         let b = Queue.open_shared("q.wal")?
         assert b.leased_count() == 1
         assert b.dequeue(0)? is .None
-        // Once A is known gone, explicit recovery releases the lease,
+        assert b.recover_expired_leases(99)? == 0
+        assert b.dequeue(99)? is .None
+        // Past the deadline, explicit recovery releases the lease,
         // preserving the attempt count, and persists across reopen.
-        assert b.recover_leases(100)? == 1
-        assert b.recover_leases(100)? == 0
+        assert b.recover_expired_leases(100)? == 1
+        assert b.recover_expired_leases(100)? == 0
+        // The stale holder is fenced out from here on.
+        assert !a.ack(id, (leased ?? a.jobs[0].clone()).lease_token, 100)?
         let c = Queue.open_shared("q.wal")?
         assert c.dequeue(99)? is .None
         let job = c.dequeue(100)?
         assert (job ?? c.jobs[0].clone()).id == id
         assert (job ?? c.jobs[0].clone()).attempts == 2
+        assert (job ?? c.jobs[0].clone()).lease_token
+            > (leased ?? a.jobs[0].clone()).lease_token
     }
 }
 
@@ -454,9 +511,330 @@ test "options open combines shared and durable" {
         options.base_backoff_ms = 10
         let q = Queue.open_with_options("q.wal", options)?
         let id = q.enqueue("email", "a@example.com", 3, 0)?
-        let _ = q.dequeue(0)?
-        assert q.fail(id, 0, "boom")? is .Retrying
+        let leased = q.dequeue(0)?
+        assert q.fail(id, (leased ?? q.jobs[0].clone()).lease_token, 0, "boom")? is .Retrying
         assert q.dequeue(9)? is .None
         assert q.dequeue(10)? is .Some(_)
+    }
+}
+
+test "stale worker cannot ack or fail after lease expiry and redelivery" {
+    provide { std.sys.MemFs } {
+        let a = Queue.open_shared("q.wal")?
+        let b = Queue.open_shared("q.wal")?
+        let id = a.enqueue("email", "a@example.com", 3, 0)?
+        let first = a.dequeue_with_lease(0, 100)?
+        let stale_token = (first ?? a.jobs[0].clone()).lease_token
+        assert (first ?? a.jobs[0].clone()).lease_deadline_ms == 100
+        // Before the deadline the job is not handed out again, and
+        // the holder can still settle it.
+        assert b.dequeue(99)? is .None
+        // At the deadline the lease is expired: even before anyone
+        // re-leases it, the stale holder can no longer settle it.
+        assert !a.ack(id, stale_token, 100)?
+        assert a.fail(id, stale_token, 100, "too late")? is .StaleLease
+        // Another worker re-leases under a strictly larger token.
+        let second = b.dequeue_with_lease(100, 100)?
+        let fresh_token = (second ?? b.jobs[0].clone()).lease_token
+        assert (second ?? b.jobs[0].clone()).id == id
+        assert fresh_token > stale_token
+        assert (second ?? b.jobs[0].clone()).attempts == 2
+        // The stale worker is fenced out for good.
+        assert !a.ack(id, stale_token, 101)?
+        assert a.fail(id, stale_token, 101, "too late")? is .StaleLease
+        assert !a.extend_lease(id, stale_token, 101, 1000)?
+        // The current holder settles normally.
+        assert b.ack(id, fresh_token, 101)?
+        assert b.pending_count() == 0
+    }
+}
+
+test "illegal transitions are rejected and write no record" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let before = std.sys.Fs.read_text("q.wal")?
+        // Ready job: ack, fail, extend and requeue are all illegal.
+        assert !q.ack(id, 1, 0)?
+        assert q.fail(id, 1, 0, "not leased")? is .IllegalTransition
+        assert !q.extend_lease(id, 1, 0, 1000)?
+        assert !q.requeue_dead(id, 0)?
+        assert !q.ack(9999, 1, 0)?
+        assert std.sys.Fs.read_text("q.wal")? == before
+        // Leased job: requeue is illegal, wrong token is stale.
+        let leased = q.dequeue(0)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        let leased_log = std.sys.Fs.read_text("q.wal")?
+        assert !q.requeue_dead(id, 0)?
+        assert !q.ack(id, token + 100, 0)?
+        assert q.fail(id, token + 100, 0, "wrong token")? is .StaleLease
+        assert std.sys.Fs.read_text("q.wal")? == leased_log
+        // Done job: everything is illegal, still no records written.
+        assert q.ack(id, token, 0)?
+        let done_log = std.sys.Fs.read_text("q.wal")?
+        assert !q.ack(id, token, 0)?
+        assert q.fail(id, token, 0, "done")? is .IllegalTransition
+        assert !q.requeue_dead(id, 0)?
+        assert std.sys.Fs.read_text("q.wal")? == done_log
+        // Invalid enqueue arguments are rejected, not coerced.
+        let bad_kind = try {
+            let _ = q.enqueue("", "x", 3, 0)?
+            false
+        } catch {
+            std.Malformed { .. } => true
+            _ => ?
+        }
+        let bad_attempts = try {
+            let _ = q.enqueue("email", "x", 0, 0)?
+            false
+        } catch {
+            std.Malformed { .. } => true
+            _ => ?
+        }
+        assert bad_kind && bad_attempts
+        assert std.sys.Fs.read_text("q.wal")? == done_log
+    }
+}
+
+test "illegal transition record in wal fails replay and quarantines" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        let _ = q.enqueue("email", "a@example.com", 3, 0)?
+        let log = std.sys.Fs.read_text("q.wal")?
+        // A checksummed ack for a job that was never leased, then an
+        // ack under a token that was never issued: both illegal.
+        let illegal = record(["A", "1", "999"])
+        std.sys.write_text("q.wal", "${log}${illegal}")?
+        let refused = try {
+            let _ = Queue.open("q.wal")?
+            false
+        } catch {
+            std.Malformed { .. } => true
+            _ => ?
+        }
+        assert refused
+        assert std.sys.Fs.read_text("q.wal.quarantine")? == illegal
+        assert Queue.repair_quarantine("q.wal")? == illegal.len()
+        let recovered = Queue.open("q.wal")?
+        assert recovered.pending_count() == 1
+        // A duplicated enqueue id is likewise corruption.
+        let dup = record(["E", "1", "email", "again@example.com", "3", "0"])
+        let clean = std.sys.Fs.read_text("q.wal")?
+        std.sys.write_text("q.wal", "${clean}${dup}")?
+        let refused_dup = try {
+            let _ = Queue.open("q.wal")?
+            false
+        } catch {
+            std.Malformed { .. } => true
+            _ => ?
+        }
+        assert refused_dup
+        assert Queue.repair_quarantine("q.wal")? == dup.len()
+        let again = Queue.open("q.wal")?
+        assert again.pending_count() == 1
+    }
+}
+
+test "exclusive open holds the wal lock for its lifetime" {
+    provide { std.sys.MemFs } {
+        {
+            let q = Queue.open_exclusive("q.wal")?
+            // The lock is linear: deferring close() consumes it on
+            // every exit path, including `?` failures.
+            defer { let _plain = ExclusiveQueue.close(move q) }
+            let id = q.enqueue("email", "a@example.com", 3, 0)?
+            let leased = q.dequeue(0)?
+            // While the owner holds the lock, no second writer opens
+            // the WAL. MemFs locks fail instead of waiting; on a real
+            // filesystem the second open blocks until close().
+            let blocked = try {
+                let _ = Queue.open_shared("q.wal")?
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+                _ => ?
+            }
+            assert blocked
+            let blocked_exclusive = try {
+                let extra = Queue.open_exclusive("q.wal")?
+                let _plain = ExclusiveQueue.close(move extra)
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+                _ => ?
+            }
+            assert blocked_exclusive
+            // The owner itself keeps working without self-deadlock.
+            assert q.ack(id, (leased ?? q.q.jobs[0].clone()).lease_token, 0)?
+        }
+        // After close() released the lock, other writers open freely.
+        let other = Queue.open_shared("q.wal")?
+        assert other.pending_count() == 0
+        // close() also returns the plain queue for ordinary use.
+        let owner = Queue.open_exclusive("q.wal")?
+        let plain = ExclusiveQueue.close(move owner)
+        assert !plain.is_exclusive()
+        let _ = plain.enqueue("email", "b@example.com", 3, 0)?
+        assert plain.pending_count() == 1
+    }
+}
+
+test "lease extension moves the deadline for the current holder only" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue_with_lease(0, 100)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        // Extending to an earlier deadline is rejected.
+        assert !q.extend_lease(id, token, 50, 10)?
+        assert q.extend_lease(id, token, 50, 200)?
+        // Past the original deadline, inside the extended one.
+        let other = Queue.open_shared("q.wal")?
+        assert other.dequeue(150)? is .None
+        assert q.ack(id, token, 150)?
+    }
+}
+
+test "expired lease with exhausted attempts dead-letters instead of redelivering" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let _ = q.enqueue("bad", "x", 1, 0)?
+        let _ = q.dequeue_with_lease(0, 100)?
+        // The only attempt expired unsettled: no second delivery.
+        assert q.dequeue(100)? is .None
+        assert q.pending_count() == 0
+        assert q.dead_letters().len() == 1
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.dead_letters().len() == 1
+        assert reopened.dequeue(200)? is .None
+    }
+}
+
+test "compaction preserves lease token deadline and counters" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue_with_lease(0, 1000)?
+        let token = (leased ?? q.jobs[0].clone()).lease_token
+        q.compact()?
+        let reopened = Queue.open_shared("q.wal")?
+        assert reopened.leased_count() == 1
+        assert reopened.dequeue(500)? is .None
+        assert !reopened.ack(id, token + 100, 500)?
+        assert reopened.ack(id, token, 500)?
+        // Tokens keep increasing across compaction and reopen.
+        let next_id = reopened.enqueue("email", "b@example.com", 3, 500)?
+        let next = reopened.dequeue(500)?
+        assert (next ?? reopened.jobs[0].clone()).id == next_id
+        assert (next ?? reopened.jobs[0].clone()).lease_token > token
+    }
+}
+
+test "legacy wal records without tokens still replay" {
+    provide { std.sys.MemFs } {
+        // Pre-0.4 record shapes: lease and ack carried no token.
+        let log = "${record(["E", "1", "email", "a@example.com", "3", "0"])}${record(["L", "1"])}${record(["E", "2", "email", "b@example.com", "3", "0"])}"
+        std.sys.write_text("q.wal", log)?
+        let q = Queue.open("q.wal")?
+        assert q.pending_count() == 2
+        // The legacy lease is recovered at open and redelivered
+        // under a fresh fencing token.
+        let job = q.dequeue(0)?
+        assert (job ?? q.jobs[0].clone()).id == 1
+        assert (job ?? q.jobs[0].clone()).lease_token != 0
+        assert q.ack(1, (job ?? q.jobs[0].clone()).lease_token, 0)?
+        let acked = "${record(["E", "1", "email", "a@example.com", "3", "0"])}${record(["L", "1"])}${record(["A", "1"])}"
+        std.sys.write_text("done.wal", acked)?
+        let done = Queue.open("done.wal")?
+        assert done.pending_count() == 0
+    }
+}
+
+test "durability is on by default" {
+    assert queue_options().durable
+    assert queue_options().lease_timeout_ms == 30000
+    provide { std.sys.MemFs } {
+        let q = Queue.open("q.wal")?
+        assert q.durable
+        let shared = Queue.open_shared("shared.wal")?
+        assert shared.durable
+    }
+}
+
+test "heartbeat extends lease by configured timeout" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.recover_leases = false
+        options.lease_timeout_ms = 1000
+        let q = Queue.open_with_options("q.wal", options)?
+        let id = q.enqueue("email", "a@example.com", 3, 0)?
+        let leased = q.dequeue(0)?
+        let job = leased ?? q.jobs[0].clone()
+        assert job.lease_deadline_ms == 1000
+        // Heartbeat at 900 moves the deadline to 1900.
+        assert q.heartbeat(id, job.lease_token, 900)?
+        let other = Queue.open_shared("q.wal")?
+        assert other.dequeue(1000)? is .None
+        assert other.dequeue(1899)? is .None
+        // At the deadline the lease is expired: heartbeat is refused
+        // and the job is claimable again under a fresh token.
+        assert !q.heartbeat(id, job.lease_token, 1900)?
+        let again = other.dequeue(1900)?
+        let redelivered = again ?? other.jobs[0].clone()
+        assert redelivered.id == id
+        assert redelivered.attempts == 2
+        assert redelivered.lease_token != job.lease_token
+        // The stale holder can neither heartbeat nor ack now.
+        assert !q.heartbeat(id, job.lease_token, 1901)?
+        assert !q.ack(id, job.lease_token, 1901)?
+        assert other.ack(id, redelivered.lease_token, 1901)?
+    }
+}
+
+test "nack retries with backoff and dead-letters at max attempts" {
+    provide { std.sys.MemFs } {
+        let options = queue_options()
+        options.recover_leases = false
+        options.base_backoff_ms = 100
+        options.max_backoff_ms = 1000
+        options.lease_timeout_ms = 1000
+        let q = Queue.open_with_options("q.wal", options)?
+        let id = q.enqueue("flaky", "x", 2, 0)?
+        let first = q.dequeue(0)?
+        let first_job = first ?? q.jobs[0].clone()
+        // A nack with a wrong token settles nothing.
+        assert q.nack(id, first_job.lease_token + 100, 0, "stale")? is .StaleLease
+        assert q.nack(id, first_job.lease_token, 0, "boom")? is .Retrying
+        assert q.dequeue(99)? is .None
+        let second = q.dequeue(100)?
+        let second_job = second ?? q.jobs[0].clone()
+        assert second_job.attempts == 2
+        assert second_job.last_error == "boom"
+        // Second nack exhausts the attempt budget.
+        assert q.nack(id, second_job.lease_token, 100, "boom again")? is .DeadLettered
+        assert q.dead_letters().len() == 1
+        assert q.dead_letters()[0].last_error == "boom again"
+        // Nacking a dead job is an illegal transition, not a retry.
+        assert q.nack(id, second_job.lease_token, 200, "third")? is .IllegalTransition
+    }
+}
+
+test "recover expired leases releases only past-deadline leases" {
+    provide { std.sys.MemFs } {
+        let q = Queue.open_shared("q.wal")?
+        let a = q.enqueue("email", "a@example.com", 3, 0)?
+        let b = q.enqueue("email", "b@example.com", 3, 0)?
+        let _ = q.dequeue_with_lease(0, 100)?
+        let _ = q.dequeue_with_lease(0, 10000)?
+        // Nothing expired yet; then only the short lease.
+        assert q.recover_expired_leases(99)? == 0
+        assert q.recover_expired_leases(100)? == 1
+        assert q.recover_expired_leases(100)? == 0
+        assert q.leased_count() == 1
+        // The recovered job is due again; the live lease is untouched.
+        let again = q.dequeue(100)?
+        assert (again ?? q.jobs[0].clone()).id == a
+        assert (again ?? q.jobs[0].clone()).attempts == 2
+        let _ = b
     }
 }

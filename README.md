@@ -1,9 +1,11 @@
 # bloodstack-queue
 
-A persistent job queue in **pure Blood Lang**: enqueue, lease, ack, fail with
-exponential-backoff retry, dead-lettering, delayed jobs and a worker loop.
-No FFI and no dependencies — persistence is an append-only write-ahead log
-(WAL) file written through the standard filesystem layer.
+A persistent job queue in **pure Blood Lang**: enqueue, lease with a
+deadline and fencing token, ack, fail with exponential-backoff retry,
+dead-lettering, delayed jobs and a worker loop. No FFI and no
+dependencies — persistence is an append-only write-ahead log (WAL)
+file written through the standard filesystem layer, flushed to stable
+storage after every record by default.
 
 It also carries byte-level wire codecs for two broker protocols —
 **AMQP 0-9-1** and **Kafka** — plus blocking TCP clients built on them:
@@ -13,16 +15,17 @@ client that tracks correlation ids and reads cluster metadata. See
 [Wire codecs](#wire-codecs-amqp-0-9-1-and-kafka) for exactly what they do
 and do not cover.
 
-Delivery is **at-least-once**: a job leased but never acked when the process
-stops becomes ready again on recovery, so handlers should tolerate seeing
-a job more than once.
+Delivery is **at-least-once**: a job leased but never acked becomes
+ready again after its lease deadline or on sole-owner recovery, so
+handlers should tolerate seeing a job more than once and make their
+effects idempotent where that matters.
 
 ## Install
 
 Vendor the package and add it as a path dependency in `package.blood`, or:
 
 ```bash
-blood pkg add github:0xLulzSec/bloodstack-queue@v0.3.0 --name bloodstack_queue
+blood pkg add github:0xLulzSec/bloodstack-queue@v0.4.0 --name bloodstack_queue
 ```
 
 ## Quick start
@@ -47,116 +50,250 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.M
 ```
 
 Time is explicit: every operation takes `now_ms` (milliseconds, any epoch
-the caller chooses). Delayed jobs, retry timing and tests are therefore
-fully deterministic, with no clock dependency inside the queue.
+the caller chooses). Delayed jobs, lease deadlines, retry timing and
+tests are therefore fully deterministic, with no clock dependency inside
+the queue. Writers sharing one WAL must share one clock epoch, or lease
+deadlines are meaningless across them.
+
+Manual leasing looks like this — note the fencing token:
+
+```blood
+let leased = q.dequeue(now)?
+if leased is .Some(job) {
+    // ... do the work before job.lease_deadline_ms ...
+    let settled = q.ack(job.id, job.lease_token, now + 5)?
+    // settled is false if the deadline passed or another worker
+    // re-leased the job under a newer token in the meantime.
+}
+```
 
 ## API
 
 | Call | Meaning |
 |---|---|
-| `Queue.open(path)` | Open or create a queue at a WAL file; replays the log. Default backoff 1s → 60s cap. |
+| `Queue.open(path)` | Open or create a queue at a WAL file; replays the log. Sole-owner restart path: unacked leases become ready again. Default backoff 1s → 60s cap, 30s leases, flush after every record. |
 | `Queue.open_with(path, base_ms, max_ms)` | Same, with custom backoff base and cap. An empty path gives a volatile in-memory queue. |
-| `Queue.open_shared(path)` | Open for sharing one WAL between writers: unacked leases stay leased instead of being recovered. |
-| `Queue.open_durable(path)` / `Queue.open_with_durable(path, base_ms, max_ms)` | Flush every record to stable storage before the operation returns. |
-| `Queue.open_with_options(path, options)` | All knobs at once (`QueueOptions` from `queue_options()`: backoff, `durable`, `recover_leases`). |
+| `Queue.open_shared(path)` | Open for sharing one WAL between writers: unacked leases stay leased under their token and deadline. |
+| `Queue.open_exclusive(path) -> ExclusiveQueue` | Single-owner mode: hold the WAL file lock for the value's whole lifetime. `ExclusiveQueue.close(move owner)` releases it and returns the plain `Queue`. Same job operations as `Queue`. |
+| `Queue.open_with_options(path, options)` / `Queue.open_exclusive_with_options(path, options)` | All knobs at once (`QueueOptions` from `queue_options()`: backoff, `durable`, `recover_leases`, `lease_timeout_ms`). |
+| `Queue.open_durable(path)` / `Queue.open_with_durable(path, base_ms, max_ms)` | Compatibility aliases: flushing every record is now the default everywhere. |
+| `Queue.repair_quarantine(path) -> u64` | Operator repair after a corrupt replay: quarantine the invalid suffix, truncate the WAL to its valid prefix, return the quarantined byte count. |
 | `q.reload()` | Refresh this instance's snapshot from the WAL, picking up other writers' changes. |
-| `q.recover_leases(now_ms) -> u64` | Release every outstanding lease back to ready; returns how many. The multi-writer crash-recovery path. |
-| `q.enqueue(kind, payload, max_attempts, now_ms) -> u64` | Enqueue a job due now; returns its id. |
+| `q.recover_expired_leases(now_ms) -> u64` | Release leases past their deadline back to ready; returns how many. Live leases are never touched. `q.recover_leases(now_ms)` is the previous name with the same expired-only meaning. |
+| `q.enqueue(kind, payload, max_attempts, now_ms) -> u64` | Enqueue a job due now; returns its id. Empty kind, kind over `MAX_JOB_KIND_BYTES` (1024), payload over `MAX_JOB_PAYLOAD_BYTES` (1048576), or `max_attempts` of 0 is rejected with `std.Malformed` and writes nothing. |
 | `q.enqueue_at(kind, payload, max_attempts, run_at_ms) -> u64` | Enqueue a job due at a future time (delayed job). |
-| `q.dequeue(now_ms) -> Option<Job>` | Lease the oldest due job (FIFO among due jobs); counts as one attempt. |
-| `q.ack(id) -> bool` | Mark a job done. False for an unknown or already-acked id. |
-| `q.fail(id, now_ms, error) -> Outcome` | `.Retrying` after backoff, `.DeadLettered` once attempts reach `max_attempts`, `.Unknown` otherwise. |
-| `q.requeue_dead(id, now_ms) -> bool` | Return a dead-lettered job to ready with attempts reset. |
-| `q.work(now_ms, max_jobs, handler) -> Stats` | Worker loop: drain due jobs through `handler: (Job) -> str`. |
+| `q.dequeue(now_ms) -> Option<Job>` | Lease the oldest due job (FIFO among due jobs, counting expired leases as due again); counts as one attempt and stamps `lease_token` + `lease_deadline_ms`. |
+| `q.dequeue_with_lease(now_ms, lease_timeout_ms) -> Option<Job>` | Same with a per-lease timeout; 0 uses the queue default. |
+| `q.ack(id, lease_token, now_ms) -> bool` | Mark a job done. True only for the current token before its deadline; stale, expired, unknown and wrong-state acks are rejected and write no record. |
+| `q.fail(id, lease_token, now_ms, error) -> Outcome` | `.Retrying` after backoff, `.DeadLettered` once attempts reach `max_attempts`, `.StaleLease` for a stale token or passed deadline, `.IllegalTransition` when the job is not leased, `.Unknown` for an unknown id. Rejections write no record. |
+| `q.extend_lease(id, lease_token, now_ms, extend_ms) -> bool` | Move the current lease's deadline to `now_ms + extend_ms`, only forward, only for the current holder. |
+| `q.heartbeat(id, lease_token, now_ms) -> bool` | Extend the current lease by the queue's configured `lease_timeout_ms` from `now_ms`. False once the deadline has passed or the token is stale. |
+| `q.nack(id, lease_token, now_ms, error) -> Outcome` | Negative acknowledgement: exactly `fail` — retry after backoff, or dead-letter at `max_attempts`. |
+| `q.requeue_dead(id, now_ms) -> bool` | Return a dead-lettered job to ready with attempts reset. False for any other state. |
+| `q.work(now_ms, max_jobs, handler) -> Stats` | Worker loop: drain due jobs through `handler: (Job) -> str`, settling each under its fencing token. |
 | `q.dead_letters() -> Vec<Job>` | Jobs that exhausted their attempts, with `last_error` recorded. |
 | `q.pending_count()` / `q.due_count(now_ms)` / `q.leased_count()` | Queue depth inspection, as of the last operation or `reload()`. |
-| `q.compact()` | Rewrite the WAL as a snapshot of live jobs plus the id counter. |
+| `q.quarantined_bytes() -> u64` | Bytes copied to `<path>.quarantine` by the most recent replay that found a torn or corrupt suffix; 0 when the log replayed clean. |
+| `q.compact()` | Atomically replace the WAL with a snapshot of live jobs plus the id and token counters. |
 | `backoff_ms(base, max, attempt) -> u64` | The retry delay for a 1-based attempt: base, 2×base, 4×base, … capped. |
+| `quarantine_path(path) -> str` | Where torn/corrupt WAL suffixes are preserved: `<path>.quarantine`. |
 
 A `Job` carries `id`, `kind`, `payload`, `attempts`, `max_attempts`,
-`run_at_ms` and `last_error`. Payloads are plain strings — encode structured
-data however the application prefers. Tabs, newlines, percent signs and
-unicode in `kind`/`payload` round-trip through the log unchanged.
+`run_at_ms`, `last_error`, `lease_token` and `lease_deadline_ms`, plus
+`job.state_name()` (`"ready"`, `"leased"`, `"done"` or `"dead"`).
+Payloads are plain strings — encode structured data however the
+application prefers. Tabs, newlines, percent signs and unicode in
+`kind`/`payload` round-trip through the log unchanged.
+
+## Leases, deadlines and fencing
+
+Every lease gets a deadline (`now_ms + lease_timeout_ms`, 30s by
+default) and a fencing token from a strictly increasing counter that
+is never reused, including across restarts and compaction. The lease
+is valid while `now_ms < lease_deadline_ms`. `ack`, `fail` and
+`extend_lease` must present the current token before the deadline:
+
+- Once the deadline passes, the holder can no longer settle the job,
+  even if nobody else has taken it yet.
+- The job then becomes leasable again; the next `dequeue` hands it out
+  under a larger token (or dead-letters it if its attempt budget is
+  already exhausted), and the stale holder's token is rejected from
+  then on — a slow or crashed worker cannot ack or fail a job another
+  worker now owns.
+- `q.recover_expired_leases(now_ms)` makes expiry explicit in the log
+  and the counts; dequeue also re-leases expired jobs on its own.
+- A worker that needs longer than one timeout heartbeats before the
+  deadline: `q.heartbeat(id, token, now_ms)` pushes the deadline out
+  by the configured timeout, `q.extend_lease(...)` by a chosen amount.
+  A heartbeat at or after the deadline is refused — the lease is
+  already lost, whether or not another worker has taken the job.
+  Settling is `ack` on success and `nack`/`fail` on failure; both
+  require the current token before the deadline.
+
+The token is a fencing token, not a credential: anyone who can read
+the WAL can read current tokens. It protects against stale workers,
+not against writers with file access.
+
+State transitions are validated twice: live operations check the
+job's current state, token and deadline before writing anything, and
+replay checks every record against the state built so far (enqueue
+creates a ready job with a fresh id; lease requires ready or a
+superseded lease with a fresh token; ack/fail/recovery/extension
+require the matching token on a leased job; requeue requires dead;
+snapshot and counter records must not move ids or tokens backward).
+An illegal live transition is rejected with no record written; an
+illegal record in the WAL is corruption (below).
 
 ## How persistence works
 
-Every state change appends one record to the WAL **before** the in-memory
-state changes, so a failed write leaves the queue untouched:
+Every state change appends one record to the WAL **before** the
+in-memory state changes, so a failed write leaves the queue untouched:
 
 ```text
 E  <id>  <kind>  <payload>  <max_attempts>  <run_at_ms>     enqueue
-L  <id>                                                     lease (dequeue)
-A  <id>                                                     ack
-F  <id>  <run_at_ms>  <error>                               fail, retry later
-D  <id>  <error>                                            dead-letter
+L  <id>  <token>  <deadline_ms>                             lease
+A  <id>  <token>                                            ack
+F  <id>  <token>  <run_at_ms>  <error>                      fail, retry
+D  <id>  <token>  <error>                                   dead-letter
+V  <id>  <token>  <run_at_ms>                               expired-lease recovery
+X  <id>  <token>  <deadline_ms>                             lease extension
 R  <id>  <run_at_ms>                                        requeue from dead
-V  <id>  <run_at_ms>                                        lease recovery
-N  <next_id>  /  S  <full job snapshot>                     compaction
+N  <next_id>  <next_token>  /  S  <full job snapshot>       compaction
 ```
 
-Fields are tab-separated with `%`-escaping, and each record ends with a
-checksum. Opening a queue replays the log in order; replay stops at the
-first record that is incomplete, not valid UTF-8, or fails its checksum,
-so a torn final write from a crash is dropped and the queue recovers to
-the last complete record. The torn tail is truncated from the file itself
-on open and on refresh, keeping later appends readable. Job ids are never
-reused, including across restarts and compaction.
+Fields are tab-separated with `%`-escaping, numeric fields are parsed
+strictly, and each record ends with a checksum. Job ids and fencing
+tokens are never reused, including across restarts and compaction.
+Record shapes without token/deadline fields are the pre-0.4 log format
+and still replay under the same state checks; a legacy lease receives
+a fresh token and no deadline. New writes always use the shapes above.
 
-Each append writes **only the new record** (append mode), never the whole
-log; call `compact()` periodically on long-lived queues to drop acked jobs
-and superseded records. Compaction replaces the WAL atomically under the
-lock, so a crash mid-compaction leaves either the old log or the snapshot.
+Each append writes **only the new record** in append mode, never the
+whole log, and flushes it to stable storage before the operation
+returns (unless `durable` was explicitly turned off in options). The
+only whole-file writes are compaction and quarantine copies, both
+atomic replacements under the lock, so a crash during either leaves
+the old file or the new one, never a mixture. Call `compact()`
+periodically on long-lived queues to drop acked jobs and superseded
+records; it preserves outstanding lease tokens and deadlines.
 
-### Multiple writers
+### Replay: torn tails and corruption are explicit
+
+Opening a queue replays the log in order and validates every record.
+Two kinds of damage are handled differently, and neither is silent:
+
+- **Torn final record** — bytes with no terminating newline at end of
+  file, the signature of a crash mid-append. The torn bytes are copied
+  to `<path>.quarantine`, truncated from the WAL (flushed), and the
+  queue opens on the valid prefix with `q.quarantined_bytes()`
+  reporting how much was set aside.
+- **Corrupt record** — a complete record that fails its checksum, is
+  not valid UTF-8, has an out-of-range or oversized field, or
+  describes an illegal state transition. Opening fails with
+  `std.Malformed` at the record's byte offset, the invalid suffix is
+  copied to `<path>.quarantine`, and the WAL itself is left untouched.
+  Inspect the quarantine file, then call
+  `Queue.repair_quarantine(path)` to truncate the WAL to its valid
+  prefix and open again. Jobs described only by quarantined records
+  are not recovered automatically.
+
+The same rules apply when a refresh during an operation finds damage
+left by another writer: the suffix is quarantined and the operation
+fails with `std.Malformed` instead of absorbing it. A torn tail is
+also truncated, so retrying the operation proceeds; a corrupt suffix
+keeps failing until `repair_quarantine` runs. Each quarantine write
+replaces the previous `<path>.quarantine`; it is an inspection aid,
+not an archive.
+
+The checksum detects torn and corrupted records; it is not
+cryptographic and does not stop deliberate tampering by someone who
+can write the WAL.
+
+### Writers: serialized operations, optional single owner
 
 Several `Queue` instances — in one process or many — may share one WAL
-file. Open them with `Queue.open_shared(path)`. Every mutating operation
-takes an exclusive advisory file lock on the WAL (`std.sys.Fs.lock_path`,
-blocking on a real filesystem) and, under that lock, refreshes its
-in-memory state if another writer changed the log: appended records are
-applied incrementally, and a rewritten log (compaction, torn-tail repair)
-is replayed in full. Ids are therefore never duplicated, records are
-never lost or interleaved, and a job leased by one writer is not leased
-again by another. The lock is held only for the operation itself, never
-while a `work()` handler runs. Inspection counts are a snapshot as of the
-last operation or `reload()`.
+file. Open them with `Queue.open_shared(path)`. Every mutating
+operation takes an exclusive advisory file lock on the WAL
+(`std.sys.Fs.lock_path`, blocking on a real filesystem) and holds it
+for the whole refresh-validate-append-flush sequence, so exactly one
+writer appends at a time: ids and tokens are never duplicated, records
+are never lost or interleaved, and a live lease is not handed out
+twice. Under the lock the instance first refreshes from the log if
+another writer changed it — appended records are applied
+incrementally, a rewritten log (compaction, repair) is replayed in
+full. The per-operation lock is never held while a `work()` handler
+runs. Inspection counts are a snapshot as of the last operation or
+`reload()`.
 
-Lease recovery is deliberately split by ownership:
+For a strict single writer, `Queue.open_exclusive(path)` returns an
+`ExclusiveQueue` that holds the file lock for its whole lifetime: no
+other library writer can open or mutate the WAL until
+`ExclusiveQueue.close(move owner)` releases it and returns the plain
+queue. The lock makes the value linear, so consume it on every exit
+path — `defer { let _plain = ExclusiveQueue.close(move owner) }` is
+the usual pattern. On a real filesystem a contending writer blocks;
+there is no fail-fast try-lock, so a stuck owner means stuck writers
+until it closes or its process exits.
 
-- `Queue.open` / `open_with` (the defaults) are the sole-owner restart
-  path: unacked leases become ready again at open. Do not use them while
-  other writers may hold leases — a starting instance would steal them.
-- `Queue.open_shared` leaves leases leased. When a writer dies holding
-  leases, call `q.recover_leases(now_ms)` once it is known to be gone (or
-  its leases have outlived a timeout you choose); attempts and
-  `last_error` are preserved, so a repeatedly crashing job still
-  dead-letters through `fail()`.
+Lease recovery at open is split by ownership:
 
-The lock is advisory: it coordinates writers that use this library, on a
-filesystem with working `flock`-style locking. A writer that edits the
-WAL by hand, or a network filesystem with broken locking, is outside the
-guarantee.
+- `Queue.open` / `open_with` / `open_exclusive` are the sole-owner
+  restart path: unacked leases become ready again at open and their
+  old tokens stop working. Do not use the first two while other
+  writers may hold live leases — a starting instance would void them
+  (the exclusive lock prevents that overlap for `open_exclusive`).
+- `Queue.open_shared` leaves leases leased. Expiry is then driven by
+  deadlines: dequeue re-leases past-deadline jobs, and
+  `recover_expired_leases(now_ms)` releases them explicitly. Attempts
+  and `last_error` are preserved either way, so a repeatedly crashing
+  job still dead-letters.
 
-### Durability
+The lock is advisory: it coordinates writers that use this library, on
+a filesystem with working `flock`-style locking. A writer that edits
+the WAL by hand, or a network filesystem with broken locking, is
+outside the guarantee.
 
-By default appends are process-crash safe but leave flushing to the
-operating system, so a power loss can drop recent records (a torn tail is
-still detected and truncated on recovery). `Queue.open_durable` flushes
-every record to stable storage before the operation returns, at the cost
-of one flush per operation. If a write or flush fails part-way, the
-operation reports an error and the in-memory state is unchanged, but a
-record that did reach the file is picked up by the next refresh — one
-more reason handlers must tolerate at-least-once delivery.
+### Durability and its limits
+
+By default every record is flushed to stable storage before its
+operation returns, at the cost of one flush per operation. Setting
+`durable: false` in options leaves flushing to the operating system:
+process-crash safe, but a power loss can drop recent records. If a
+write or flush fails part-way, the operation reports an error and the
+in-memory state is unchanged, but a complete record that did reach
+the file is picked up by the next refresh — one more reason handlers
+must tolerate at-least-once delivery.
+
+Honest limits of the current design:
+
+- One WAL file on one filesystem: no replication, no failover, and
+  replay/refresh cost grows with log size between compactions.
+- Flushing covers the WAL file's contents. Creating the WAL or
+  quarantine file also needs its directory entry to reach stable
+  storage, which this package does not flush explicitly; a power loss
+  at exactly that moment can lose a just-created file.
+- Deadlines trust the caller's `now_ms`. Clock skew between writers,
+  or a caller passing the wrong epoch, can expire leases early or
+  late; fencing still prevents a stale holder from settling a
+  re-leased job.
+- A lease record superseding a previous lease is accepted on replay
+  when its token is fresh, because the record alone cannot prove the
+  old deadline had passed; live writers only supersede after expiry
+  or sole-owner recovery, and the old token is fenced out either way.
+- Handlers run in-process and synchronously in `work()`; there is no
+  preemption of a handler that runs past its lease deadline. Drive
+  `dequeue`/`ack` directly with advancing times for long jobs, and
+  use `extend_lease` to keep a lease alive.
 
 ## Example
 
 ```bash
-blood run
+cd examples && blood run
 ```
 
-Enqueues an email job, a flaky resize job and a delayed report, drains the
-due jobs, retries the flaky one after its backoff, then reopens the queue
-from its WAL file and compacts it:
+Enqueues an email job, a flaky resize job and a delayed report, drains
+the due jobs, retries the flaky one after its backoff, then reopens the
+queue from its WAL file and compacts it:
 
 ```text
 processed=2 succeeded=1 failed=1 dead=0
@@ -305,29 +442,41 @@ groups, record batches, broker failover and retries.
 
 ```bash
 blood check
-blood test    # 46 tests
-blood run     # example worker
+blood test    # 61 tests, including deterministic AMQP/Kafka codec
+              # fuzz and frame/job budget caps (fuzz_tests.blood)
+cd examples && blood run     # example worker
 ```
 
-The tests cover FIFO leasing, delayed jobs, ack/fail semantics, backoff
-timing and capping, dead-lettering and requeue, reopen persistence, crash
-recovery of an unacked lease, torn-tail (including a split UTF-8
-character) and corrupt-record recovery with on-disk truncation, payload
-escaping, the worker loop and compaction. Multi-writer tests interleave
-two instances on one WAL — unique ids, no lost records, no double lease,
-shared-open lease protection, explicit lease recovery, compaction racing
-another writer's enqueue, append-only growth, and proof that operations
-take the file lock. Client tests run scripted fake brokers in forked
-tasks over loopback TCP: the AMQP handshake with tune negotiation, a
-publish body chunked to a small negotiated frame-max, consume/deliver/
-ack, heartbeat skipping, a broker-refused handshake, Kafka metadata
-round trips with correlation tracking, and a correlation-id mismatch. The codec tests check
-encode and decode against byte fixtures computed from the protocol
-layouts independently of this implementation (handshake, publish,
-consume, deliver, content header, field tables, Metadata v9 request and
-response, varints), plus fail-closed cases: bad frame-end, unknown types,
-oversized or truncated frames, trailing bytes, reserved flag bits,
-out-of-order tagged fields and invalid UTF-8.
+The queue tests cover FIFO leasing, delayed jobs, ack/fail semantics
+under fencing tokens, backoff timing and capping, dead-lettering and
+requeue, reopen persistence, crash recovery of an unacked lease with
+the old token fenced out, stale-worker rejection after lease expiry
+and redelivery, lease extension, heartbeat and nack semantics,
+expired-lease recovery and
+dead-lettering, illegal live transitions writing no record, illegal
+transition records failing replay, torn tails (including a split UTF-8
+character) quarantined and truncated with the count reported, corrupt
+records failing open explicitly with quarantine plus operator repair,
+payload escaping, job size caps, the worker loop, compaction
+preserving lease token/deadline/counters, pre-0.4 log replay, and
+durability on by default. Multi-writer tests interleave two instances
+on one WAL — unique ids and tokens, no lost records, no double lease,
+shared-open lease protection, compaction racing another writer's
+enqueue, append-only growth, proof that operations take the file lock,
+and the exclusive single-owner lock blocking a second writer until
+close. Client tests run scripted fake brokers in forked tasks over
+loopback TCP: the AMQP handshake with tune negotiation, a publish body
+chunked to a small negotiated frame-max, consume/deliver/ack, heartbeat
+skipping, a broker-refused handshake, Kafka metadata round trips with
+correlation tracking, and a correlation-id mismatch. The codec tests
+check encode and decode against byte fixtures computed from the
+protocol layouts independently of this implementation (handshake,
+publish, consume, deliver, content header, field tables, Metadata v9
+request and response, varints), plus fail-closed cases: bad frame-end,
+unknown types, oversized or truncated frames, trailing bytes, reserved
+flag bits, out-of-order tagged fields and invalid UTF-8. Deterministic
+fuzz tests mutate fixed seed frames through the decoders and check
+declared-length caps refuse oversized frames before allocation.
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the language.
 

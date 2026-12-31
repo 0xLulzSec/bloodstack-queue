@@ -3,6 +3,61 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
+## [0.4.0] - 2026-12-31
+
+### Added
+
+- Lease deadlines and fencing tokens: `dequeue` stamps each lease with
+  a strictly increasing `lease_token` and `lease_deadline_ms` (30s by
+  default, `lease_timeout_ms` in options or per lease via
+  `dequeue_with_lease`). Expired leases are re-leased under a new
+  token, or dead-lettered when the attempt budget is exhausted.
+  `extend_lease` moves a live deadline forward for the current holder,
+  `heartbeat` extends it by the configured timeout, `nack` is the
+  negative-acknowledgement spelling of `fail`, and
+  `recover_expired_leases(now_ms)` releases past-deadline leases
+  explicitly without touching live ones.
+- Single-owner mode: `Queue.open_exclusive` returns an
+  `ExclusiveQueue` holding the WAL file lock for its whole lifetime;
+  `ExclusiveQueue.close(move owner)` releases it and returns the plain
+  queue.
+- Explicit replay damage handling: a torn final record is copied to
+  `<path>.quarantine`, truncated from the WAL, and reported through
+  `quarantined_bytes()`; a corrupt complete record fails open with
+  `std.Malformed`, quarantines the invalid suffix, and leaves the WAL
+  untouched until `Queue.repair_quarantine(path)` truncates it to the
+  valid prefix. Refresh during an operation reports damage the same
+  way instead of absorbing it.
+- Job size budgets: kind and payload caps
+  (`MAX_JOB_KIND_BYTES`, `MAX_JOB_PAYLOAD_BYTES`) enforced on enqueue
+  and replay. Deterministic codec fuzz tests and declared-length cap
+  tests. `Job.state_name()` and `quarantine_path(path)`.
+
+### Changed
+
+- Breaking: `ack(id, lease_token, now_ms)` and
+  `fail(id, lease_token, now_ms, error)` require the current fencing
+  token before the lease deadline. A stale worker can no longer settle
+  a re-leased job. `fail` gains `.StaleLease` and
+  `.IllegalTransition` outcomes; illegal transitions are rejected with
+  no record written, and replay validates every record's transition,
+  token monotonicity, and field ranges. Pre-0.4 WAL records without
+  token fields still replay.
+- Durability is on by default: every append is flushed to stable
+  storage before its operation returns, on every open path.
+  `durable: false` in options opts out explicitly. Appends still write
+  only the new record; compaction and quarantine copies are atomic,
+  flushed replacements.
+- `recover_leases(now_ms)` now releases only leases past their
+  deadline, never live ones. Empty kind, oversized kind/payload, and
+  `max_attempts` of 0 are rejected instead of coerced.
+- Library shape for registry listing: removed `entry` from the
+  library manifest, declared `caps: []` (smallest true set; see
+  manifest), moved the example program to the `examples/` workspace
+  member, and pinned the toolchain in `workspace.blood`.
+
+Tested with Blood toolchain 0.0.28 (61 tests).
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
