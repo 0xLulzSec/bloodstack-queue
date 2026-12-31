@@ -1,0 +1,488 @@
+namespace bloodstack_queue
+
+// Kafka wire codec: size-prefixed request/response framing with
+// headers, the primitive field encodings, and a full Metadata API
+// version 9 codec (the first flexible version of that API).
+//
+// This is a codec only: it opens no socket, performs no ApiVersions
+// negotiation, SASL or TLS, and tracks no correlation ids. A caller
+// owns the transport, picks api versions both sides support, and
+// matches responses to requests by correlation id.
+//
+// Wire layout recap (fixed-width integers big-endian):
+//   frame: size:i32 (bytes following) header body
+//   request header v1: api_key:i16 api_version:i16
+//     correlation_id:i32 client_id:nullable-string
+//   request header v2 (flexible APIs): same fields, then tagged
+//     fields. client_id stays a nullable string, not a compact one.
+//   response header v0: correlation_id:i32
+//   response header v1 (flexible APIs): correlation_id, tagged fields
+//   nullable string: i16 length (-1 = null) + UTF-8 bytes
+//   compact string: uvarint length+1 (0 = null, nullable form only)
+//   compact array: uvarint count+1 (0 = null)
+//   tagged fields: uvarint count, then per field uvarint tag,
+//     uvarint size, size bytes; tags ascend. Unknown tagged fields
+//     are skipped on decode, which is their purpose.
+//   boolean: one byte, 0 or 1 when written; any nonzero reads true.
+
+pub const KAFKA_API_PRODUCE: i64 = 0
+pub const KAFKA_API_FETCH: i64 = 1
+pub const KAFKA_API_LIST_OFFSETS: i64 = 2
+pub const KAFKA_API_METADATA: i64 = 3
+pub const KAFKA_API_API_VERSIONS: i64 = 18
+
+pub struct KafkaRequestHeader {
+    pub api_key: i64
+    pub api_version: i64
+    pub correlation_id: i64
+    pub client_id: Option<str>
+    // True when the api version uses the flexible encoding, which
+    // selects request header v2 (with tagged fields) over v1.
+    pub flexible: bool
+}
+
+pub struct KafkaDecodedRequest {
+    pub header: KafkaRequestHeader
+    pub body: Vec<u8>
+    pub consumed: u64
+}
+
+pub struct KafkaDecodedResponse {
+    pub correlation_id: i64
+    pub body: Vec<u8>
+    pub consumed: u64
+}
+
+@derive(Copy)
+pub struct KafkaVarint {
+    pub value: i64
+    pub consumed: u64
+}
+
+// Zig-zag varint, used inside record batches and some group APIs.
+pub fn kafka_encode_varint(value: i64) -> Vec<u8> {
+    if value >= 0 {
+        w_uvarint((value * 2).to_u64())
+    } else {
+        w_uvarint((0 - (value + 1) * 2 + 1).to_u64())
+    }
+}
+
+pub fn kafka_decode_varint(data: Vec<u8>) -> KafkaVarint fails { std.Malformed } {
+    let r = WireReader.new(data)
+    let raw = r.uvarint()?
+    w_check(raw <= 18446744073709551615)?
+    let value = if raw % 2 == 0 {
+        (raw / 2).to_i64()
+    } else {
+        0 - ((raw - 1) / 2).to_i64() - 1
+    }
+    KafkaVarint { value: value, consumed: r.pos }
+}
+
+fn kafka_nullable_string(s: Option<str>) -> Vec<u8> fails { std.Malformed } {
+    if s.is_none() { return w_i16(0 - 1)? }
+    let text = s ?? ""
+    w_check(text.len() <= 32767)?
+    let out = w_i16(text.len().to_i64())?
+    w_cat(out, std.bytes.of_str(text))
+}
+
+fn WireReader.kafka_nullable_string(mut r: WireReader) -> Option<str> fails { std.Malformed } {
+    let n = r.i16()?
+    if n == 0 - 1 { return .None }
+    w_check(n >= 0)?
+    .Some(r.text(n.to_u64())?)
+}
+
+fn kafka_compact_string(s: str) -> Vec<u8> {
+    w_cat(w_uvarint(s.len() + 1), std.bytes.of_str(s))
+}
+
+fn kafka_compact_nullable_string(s: Option<str>) -> Vec<u8> {
+    if s.is_none() { return w_uvarint(0) }
+    kafka_compact_string(s ?? "")
+}
+
+fn WireReader.kafka_compact_string(mut r: WireReader) -> str fails { std.Malformed } {
+    let n = r.uvarint()?
+    w_check(n >= 1)?
+    r.text(n - 1)?
+}
+
+fn WireReader.kafka_compact_nullable_string(mut r: WireReader) -> Option<str> fails { std.Malformed } {
+    let n = r.uvarint()?
+    if n == 0 { return .None }
+    .Some(r.text(n - 1)?)
+}
+
+fn WireReader.kafka_bool(mut r: WireReader) -> bool fails { std.Malformed } {
+    r.u8()? != 0
+}
+
+// Tagged fields: written as an empty section; on decode unknown
+// fields are skipped after bounds and ascending-tag checks.
+fn WireReader.kafka_tagged_fields(mut r: WireReader) fails { std.Malformed } {
+    let count = r.uvarint()?
+    w_check(count <= r.remaining())?
+    let last_tag: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        let tag = r.uvarint()?
+        if i > 0 { w_check(tag > last_tag)? }
+        last_tag = tag
+        let size = r.uvarint()?
+        let _ = r.bytes(size)?
+        i = i + 1
+    }
+}
+
+fn kafka_frame(payload: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    w_check(payload.len() <= 2147483647)?
+    w_cat(w_i32(payload.len().to_i64())?, payload)
+}
+
+// Split one frame off the front of data. max_size bounds the declared
+// frame size; a larger declaration, a negative size, or input shorter
+// than the declaration is rejected rather than partially decoded.
+fn kafka_unframe(data: Vec<u8>, max_size: u64) -> KafkaDecodedResponse fails { std.Malformed } {
+    let r = WireReader.new(data)
+    let size = r.i32()?
+    w_check(size >= 0 && size.to_u64() <= max_size)?
+    let payload = r.bytes(size.to_u64())?
+    KafkaDecodedResponse { correlation_id: 0, body: payload, consumed: r.pos }
+}
+
+pub fn kafka_encode_request_frame(header: KafkaRequestHeader, body: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    let payload = w_i16(header.api_key)?
+    payload = w_cat(payload, w_i16(header.api_version)?)
+    payload = w_cat(payload, w_i32(header.correlation_id)?)
+    payload = w_cat(payload, kafka_nullable_string(header.client_id)?)
+    if header.flexible { payload = w_cat(payload, w_uvarint(0)) }
+    payload = w_cat(payload, body)
+    kafka_frame(payload)?
+}
+
+// The flexible flag cannot be read from the bytes: it follows from
+// the api key and version the caller is speaking, so the caller
+// states it and the header is then checked field by field.
+pub fn kafka_decode_request_frame(data: Vec<u8>, flexible: bool, max_size: u64) -> KafkaDecodedRequest fails { std.Malformed } {
+    let framed = kafka_unframe(data, max_size)?
+    let r = WireReader.new(framed.body)
+    let header = KafkaRequestHeader {
+        api_key: r.i16()?,
+        api_version: r.i16()?,
+        correlation_id: r.i32()?,
+        client_id: r.kafka_nullable_string()?,
+        flexible: flexible,
+    }
+    w_check(header.api_key >= 0 && header.api_version >= 0)?
+    if flexible { r.kafka_tagged_fields()? }
+    KafkaDecodedRequest {
+        header: header,
+        body: r.bytes(r.remaining())?,
+        consumed: framed.consumed,
+    }
+}
+
+pub fn kafka_encode_response_frame(correlation_id: i64, flexible: bool, body: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    let payload = w_i32(correlation_id)?
+    if flexible { payload = w_cat(payload, w_uvarint(0)) }
+    payload = w_cat(payload, body)
+    kafka_frame(payload)?
+}
+
+pub fn kafka_decode_response_frame(data: Vec<u8>, flexible: bool, max_size: u64) -> KafkaDecodedResponse fails { std.Malformed } {
+    let framed = kafka_unframe(data, max_size)?
+    let r = WireReader.new(framed.body)
+    let correlation_id = r.i32()?
+    if flexible { r.kafka_tagged_fields()? }
+    KafkaDecodedResponse {
+        correlation_id: correlation_id,
+        body: r.bytes(r.remaining())?,
+        consumed: framed.consumed,
+    }
+}
+
+// ---------- Metadata API, version 9 (flexible) ----------
+//
+// Request body:
+//   topics: compact array of { name: compact string, tagged }
+//     (null array asks for every topic; empty asks for none)
+//   allow_auto_topic_creation: bool
+//   include_cluster_authorized_operations: bool
+//   include_topic_authorized_operations: bool
+//   tagged fields
+// Response body:
+//   throttle_time_ms: i32
+//   brokers: compact array of { node_id i32, host compact string,
+//     port i32, rack compact nullable string, tagged }
+//   cluster_id: compact nullable string
+//   controller_id: i32
+//   topics: compact array of { error_code i16, name compact string,
+//     is_internal bool, partitions compact array of { error_code i16,
+//     partition_index i32, leader_id i32, leader_epoch i32,
+//     replica_nodes compact array of i32, isr_nodes ditto,
+//     offline_replicas ditto, tagged },
+//     topic_authorized_operations i32, tagged }
+//   cluster_authorized_operations: i32
+//   tagged fields
+// Authorized-operations fields read -2147483648 when the matching
+// include flag was false.
+
+pub struct KafkaMetadataRequest {
+    // None requests metadata for all topics.
+    pub topics: Option<Vec<str>>
+    pub allow_auto_topic_creation: bool
+    pub include_cluster_authorized_operations: bool
+    pub include_topic_authorized_operations: bool
+}
+
+pub fn kafka_encode_metadata_request_v9_body(req: KafkaMetadataRequest) -> Vec<u8> fails { std.Malformed } {
+    let out = Vec.new<u8>()
+    if req.topics.is_none() {
+        out = w_cat(out, w_uvarint(0))
+    } else {
+        let topics = req.topics ?? Vec.new<str>()
+        out = w_cat(out, w_uvarint(topics.len() + 1))
+        for name in topics {
+            out = w_cat(out, kafka_compact_string(name))
+            out = w_cat(out, w_uvarint(0))
+        }
+    }
+    out = w_cat(out, w_bool(req.allow_auto_topic_creation))
+    out = w_cat(out, w_bool(req.include_cluster_authorized_operations))
+    out = w_cat(out, w_bool(req.include_topic_authorized_operations))
+    out = w_cat(out, w_uvarint(0))
+    out
+}
+
+pub fn kafka_decode_metadata_request_v9_body(body: Vec<u8>) -> KafkaMetadataRequest fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let count = r.uvarint()?
+    let topics = Vec.new<str>()
+    let is_null = count == 0
+    if !is_null {
+        w_check(count - 1 <= r.remaining())?
+        let i: u64 = 0
+        loop {
+            if i >= count - 1 { break }
+            topics.push(r.kafka_compact_string()?)
+            r.kafka_tagged_fields()?
+            i = i + 1
+        }
+    }
+    let out = KafkaMetadataRequest {
+        topics: if is_null { .None } else { .Some(topics) },
+        allow_auto_topic_creation: r.kafka_bool()?,
+        include_cluster_authorized_operations: r.kafka_bool()?,
+        include_topic_authorized_operations: r.kafka_bool()?,
+    }
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    out
+}
+
+pub fn kafka_encode_metadata_request_v9(correlation_id: i64, client_id: Option<str>,
+        req: KafkaMetadataRequest) -> Vec<u8> fails { std.Malformed } {
+    kafka_encode_request_frame(KafkaRequestHeader {
+        api_key: KAFKA_API_METADATA,
+        api_version: 9,
+        correlation_id: correlation_id,
+        client_id: client_id.clone(),
+        flexible: true,
+    }, kafka_encode_metadata_request_v9_body(req)?)?
+}
+
+pub fn kafka_decode_metadata_request_v9(data: Vec<u8>, max_size: u64) -> KafkaDecodedRequest fails { std.Malformed } {
+    let decoded = kafka_decode_request_frame(data, true, max_size)?
+    w_check(decoded.header.api_key == KAFKA_API_METADATA && decoded.header.api_version == 9)?
+    // Validate the body eagerly so a malformed request fails here,
+    // not later in whoever consumes the decoded frame.
+    let _ = kafka_decode_metadata_request_v9_body(decoded.body)?
+    decoded
+}
+
+pub struct KafkaBroker {
+    pub node_id: i64
+    pub host: str
+    pub port: i64
+    pub rack: Option<str>
+}
+
+pub struct KafkaPartition {
+    pub error_code: i64
+    pub partition_index: i64
+    pub leader_id: i64
+    pub leader_epoch: i64
+    pub replica_nodes: Vec<i64>
+    pub isr_nodes: Vec<i64>
+    pub offline_replicas: Vec<i64>
+}
+
+pub struct KafkaTopicMetadata {
+    pub error_code: i64
+    pub name: str
+    pub is_internal: bool
+    pub partitions: Vec<KafkaPartition>
+    pub topic_authorized_operations: i64
+}
+
+pub struct KafkaMetadataResponse {
+    pub throttle_time_ms: i64
+    pub brokers: Vec<KafkaBroker>
+    pub cluster_id: Option<str>
+    pub controller_id: i64
+    pub topics: Vec<KafkaTopicMetadata>
+    pub cluster_authorized_operations: i64
+}
+
+fn kafka_i32_array(values: Vec<i64>) -> Vec<u8> fails { std.Malformed } {
+    let out = w_uvarint(values.len() + 1)
+    for v in values { out = w_cat(out, w_i32(v)?) }
+    out
+}
+
+fn WireReader.kafka_i32_array(mut r: WireReader) -> Vec<i64> fails { std.Malformed } {
+    let count = r.uvarint()?
+    w_check(count >= 1)?
+    w_check((count - 1) * 4 <= r.remaining())?
+    let out = Vec.new<i64>()
+    let i: u64 = 0
+    loop {
+        if i >= count - 1 { break }
+        out.push(r.i32()?)
+        i = i + 1
+    }
+    out
+}
+
+pub fn kafka_encode_metadata_response_v9_body(resp: KafkaMetadataResponse) -> Vec<u8> fails { std.Malformed } {
+    let out = w_i32(resp.throttle_time_ms)?
+    out = w_cat(out, w_uvarint(resp.brokers.len() + 1))
+    for b in resp.brokers {
+        out = w_cat(out, w_i32(b.node_id)?)
+        out = w_cat(out, kafka_compact_string(b.host))
+        out = w_cat(out, w_i32(b.port)?)
+        out = w_cat(out, kafka_compact_nullable_string(b.rack))
+        out = w_cat(out, w_uvarint(0))
+    }
+    out = w_cat(out, kafka_compact_nullable_string(resp.cluster_id))
+    out = w_cat(out, w_i32(resp.controller_id)?)
+    out = w_cat(out, w_uvarint(resp.topics.len() + 1))
+    for t in resp.topics {
+        out = w_cat(out, w_i16(t.error_code)?)
+        out = w_cat(out, kafka_compact_string(t.name))
+        out = w_cat(out, w_bool(t.is_internal))
+        out = w_cat(out, w_uvarint(t.partitions.len() + 1))
+        for p in t.partitions {
+            out = w_cat(out, w_i16(p.error_code)?)
+            out = w_cat(out, w_i32(p.partition_index)?)
+            out = w_cat(out, w_i32(p.leader_id)?)
+            out = w_cat(out, w_i32(p.leader_epoch)?)
+            out = w_cat(out, kafka_i32_array(p.replica_nodes)?)
+            out = w_cat(out, kafka_i32_array(p.isr_nodes)?)
+            out = w_cat(out, kafka_i32_array(p.offline_replicas)?)
+            out = w_cat(out, w_uvarint(0))
+        }
+        out = w_cat(out, w_i32(t.topic_authorized_operations)?)
+        out = w_cat(out, w_uvarint(0))
+    }
+    out = w_cat(out, w_i32(resp.cluster_authorized_operations)?)
+    out = w_cat(out, w_uvarint(0))
+    out
+}
+
+pub fn kafka_decode_metadata_response_v9_body(body: Vec<u8>) -> KafkaMetadataResponse fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let throttle = r.i32()?
+    let broker_count = r.uvarint()?
+    w_check(broker_count >= 1 && broker_count - 1 <= r.remaining())?
+    let brokers = Vec.new<KafkaBroker>()
+    let i: u64 = 0
+    loop {
+        if i >= broker_count - 1 { break }
+        let broker = KafkaBroker {
+            node_id: r.i32()?,
+            host: r.kafka_compact_string()?,
+            port: r.i32()?,
+            rack: r.kafka_compact_nullable_string()?,
+        }
+        r.kafka_tagged_fields()?
+        brokers.push(broker)
+        i = i + 1
+    }
+    let cluster_id = r.kafka_compact_nullable_string()?
+    let controller_id = r.i32()?
+    let topic_count = r.uvarint()?
+    w_check(topic_count >= 1 && topic_count - 1 <= r.remaining())?
+    let topics = Vec.new<KafkaTopicMetadata>()
+    let j: u64 = 0
+    loop {
+        if j >= topic_count - 1 { break }
+        let error_code = r.i16()?
+        let name = r.kafka_compact_string()?
+        let is_internal = r.kafka_bool()?
+        let partition_count = r.uvarint()?
+        w_check(partition_count >= 1 && partition_count - 1 <= r.remaining())?
+        let partitions = Vec.new<KafkaPartition>()
+        let k: u64 = 0
+        loop {
+            if k >= partition_count - 1 { break }
+            let partition = KafkaPartition {
+                error_code: r.i16()?,
+                partition_index: r.i32()?,
+                leader_id: r.i32()?,
+                leader_epoch: r.i32()?,
+                replica_nodes: r.kafka_i32_array()?,
+                isr_nodes: r.kafka_i32_array()?,
+                offline_replicas: r.kafka_i32_array()?,
+            }
+            r.kafka_tagged_fields()?
+            partitions.push(partition)
+            k = k + 1
+        }
+        let topic = KafkaTopicMetadata {
+            error_code: error_code,
+            name: name,
+            is_internal: is_internal,
+            partitions: partitions,
+            topic_authorized_operations: r.i32()?,
+        }
+        r.kafka_tagged_fields()?
+        topics.push(topic)
+        j = j + 1
+    }
+    let out = KafkaMetadataResponse {
+        throttle_time_ms: throttle,
+        brokers: brokers,
+        cluster_id: cluster_id,
+        controller_id: controller_id,
+        topics: topics,
+        cluster_authorized_operations: r.i32()?,
+    }
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    out
+}
+
+pub fn kafka_encode_metadata_response_v9(correlation_id: i64, resp: KafkaMetadataResponse) -> Vec<u8> fails { std.Malformed } {
+    kafka_encode_response_frame(correlation_id, true,
+        kafka_encode_metadata_response_v9_body(resp)?)?
+}
+
+pub struct KafkaDecodedMetadataResponse {
+    pub correlation_id: i64
+    pub response: KafkaMetadataResponse
+    pub consumed: u64
+}
+
+pub fn kafka_decode_metadata_response_v9(data: Vec<u8>, max_size: u64) -> KafkaDecodedMetadataResponse fails { std.Malformed } {
+    let framed = kafka_decode_response_frame(data, true, max_size)?
+    KafkaDecodedMetadataResponse {
+        correlation_id: framed.correlation_id,
+        response: kafka_decode_metadata_response_v9_body(framed.body)?,
+        consumed: framed.consumed,
+    }
+}

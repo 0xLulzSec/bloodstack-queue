@@ -1,0 +1,156 @@
+namespace bloodstack_queue
+
+// Shared byte-level helpers for the AMQP 0-9-1 and Kafka wire codecs.
+//
+// Both protocols are big-endian and length-prefixed. Decoding is
+// fail-closed: truncated input, out-of-range lengths, invalid UTF-8 in
+// string fields and trailing bytes where a structure must end exactly
+// all fail with std.Malformed instead of producing a partial value.
+// Encoders validate field ranges before writing anything, so a value
+// that cannot be represented on the wire fails rather than truncating.
+
+struct WireReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+fn WireReader.new(data: Vec<u8>) -> WireReader {
+    WireReader { data: data.clone(), pos: 0 }
+}
+
+fn WireReader.remaining(r: WireReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+fn WireReader.u8(mut r: WireReader) -> u64 fails { std.Malformed } {
+    if r.remaining() < 1 { fail std.Malformed { at: r.pos } }
+    let v = r.data[r.pos].to_u64()
+    r.pos = r.pos + 1
+    v
+}
+
+fn WireReader.u16(mut r: WireReader) -> u64 fails { std.Malformed } {
+    let hi = r.u8()?
+    let lo = r.u8()?
+    hi * 256 + lo
+}
+
+fn WireReader.u32(mut r: WireReader) -> u64 fails { std.Malformed } {
+    let a = r.u16()?
+    let b = r.u16()?
+    a * 65536 + b
+}
+
+fn WireReader.u64(mut r: WireReader) -> u64 fails { std.Malformed } {
+    let a = r.u32()?
+    let b = r.u32()?
+    a * 4294967296 + b
+}
+
+// Signed views of the fixed-width integers. Values travel as i64 in the
+// public structures; the wire form is two's complement big-endian.
+fn WireReader.i16(mut r: WireReader) -> i64 fails { std.Malformed } {
+    let v = r.u16()?
+    if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }
+}
+
+fn WireReader.i32(mut r: WireReader) -> i64 fails { std.Malformed } {
+    let v = r.u32()?
+    if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() }
+}
+
+fn WireReader.bytes(mut r: WireReader, n: u64) -> Vec<u8> fails { std.Malformed } {
+    if n > r.remaining() { fail std.Malformed { at: r.pos } }
+    let out = r.data.slice(r.pos, r.pos + n)
+    r.pos = r.pos + n
+    out
+}
+
+fn WireReader.text(mut r: WireReader, n: u64) -> str fails { std.Malformed } {
+    let raw = r.bytes(n)?
+    std.text.from_utf8_slice(raw.view_of())?
+}
+
+fn WireReader.expect_end(r: WireReader) fails { std.Malformed } {
+    if r.pos != r.data.len() { fail std.Malformed { at: r.pos } }
+}
+
+// Unsigned LEB128 varint, as used by the Kafka flexible encoding.
+// At most 10 bytes; a longer or overflowing encoding is rejected.
+fn WireReader.uvarint(mut r: WireReader) -> u64 fails { std.Malformed } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if shift >= 70 { fail std.Malformed { at: r.pos } }
+        let b = r.u8()?
+        let low = b % 128
+        if shift == 63 && low > 1 { fail std.Malformed { at: r.pos } }
+        value = value + (low << shift)
+        if b < 128 { break }
+        shift = shift + 7
+    }
+    value
+}
+
+fn w_check(ok: bool) fails { std.Malformed } {
+    if !ok { fail std.Malformed { at: 0 } }
+}
+
+fn w_cat(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = a.clone()
+    for x in b { out.push(x) }
+    out
+}
+
+fn w_u8(v: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(v <= 255)?
+    [v.to_u8()]
+}
+
+fn w_u16(v: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(v <= 65535)?
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(v.to_u16())
+    std.bytes.Bytes.into_vec(b)
+}
+
+fn w_u32(v: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(v <= 4294967295)?
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(v.to_u32())
+    std.bytes.Bytes.into_vec(b)
+}
+
+fn w_u64(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(v)
+    std.bytes.Bytes.into_vec(b)
+}
+
+fn w_i16(v: i64) -> Vec<u8> fails { std.Malformed } {
+    w_check(v >= 0 - 32768 && v <= 32767)?
+    if v < 0 { w_u16((v + 65536).to_u64())? } else { w_u16(v.to_u64())? }
+}
+
+fn w_i32(v: i64) -> Vec<u8> fails { std.Malformed } {
+    w_check(v >= 0 - 2147483648 && v <= 2147483647)?
+    if v < 0 { w_u32((v + 4294967296).to_u64())? } else { w_u32(v.to_u64())? }
+}
+
+fn w_bool(v: bool) -> Vec<u8> {
+    if v { [1] } else { [0] }
+}
+
+fn w_uvarint(v: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let rest = v
+    loop {
+        if rest < 128 {
+            out.push(rest.to_u8())
+            break
+        }
+        out.push((rest % 128 + 128).to_u8())
+        rest = rest / 128
+    }
+    out
+}

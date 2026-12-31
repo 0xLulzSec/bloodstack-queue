@@ -1,0 +1,486 @@
+namespace bloodstack_queue
+
+// Byte-fixture tests for the AMQP 0-9-1 and Kafka codecs. The hex
+// fixtures were computed from the protocol layouts independently of
+// this implementation, so an encode/decode pair that is consistently
+// wrong in the same way still fails here.
+
+fn hex_val(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { return c.to_u64() - 48 }
+    if c >= 97 && c <= 102 { return c.to_u64() - 87 }
+    0
+}
+
+fn unhex(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i + 1 >= s.len() { break }
+        out.push((hex_val(s.byte(i)) * 16 + hex_val(s.byte(i + 1))).to_u8())
+        i = i + 2
+    }
+    out
+}
+
+fn to_hex(data: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in data {
+        out.push(digits[b.to_u64() / 16..b.to_u64() / 16 + 1])
+        out.push(digits[b.to_u64() % 16..b.to_u64() % 16 + 1])
+    }
+    out
+}
+
+fn amqp_method_of(hex: str) -> AmqpMethod fails { std.Malformed } {
+    let decoded = amqp_decode_frame(unhex(hex), 131072)?
+    assert decoded.consumed == unhex(hex).len()
+    amqp_decode_method(decoded.frame)?
+}
+
+test "amqp protocol header and heartbeat fixture" {
+    assert to_hex(amqp_protocol_header()) == "414d515000000901"
+    assert to_hex(amqp_encode_heartbeat()?) == "08000000000000ce"
+    let decoded = amqp_decode_frame(unhex("08000000000000ce"), 131072)?
+    assert decoded.frame.frame_type == AMQP_FRAME_HEARTBEAT
+    assert decoded.consumed == 8
+}
+
+test "amqp connection start and start-ok fixtures" {
+    let start = amqp_decode_connection_start(amqp_method_of(
+        "0100000000002f000a000a0009000000130770726f64756374530000000662726f6b657200000005504c41494e00000005656e5f5553ce")?)?
+    assert start.version_major == 0
+    assert start.version_minor == 9
+    assert start.server_properties.len() == 1
+    assert start.server_properties[0].name == "product"
+    assert start.server_properties[0].text == "broker"
+    assert start.mechanisms == "PLAIN"
+    assert start.locales == "en_US"
+
+    let ok = AmqpConnectionStartOk {
+        client_properties: [
+            amqp_field_str("product", "bloodstack-queue"),
+            amqp_field_str("version", "0.2.0"),
+        ],
+        mechanism: "PLAIN",
+        response: amqp_plain_response("guest", "guest"),
+        locale: "en_US",
+    }
+    let fixture = "01000000000053000a000b0000002f0770726f647563745300000010626c6f6f64737461636b2d71756575650776657273696f6e5300000005302e322e3005504c41494e0000000c00677565737400677565737405656e5f5553ce"
+    assert to_hex(amqp_encode_connection_start_ok(ok)?) == fixture
+    let back = amqp_decode_connection_start_ok(amqp_method_of(fixture)?)?
+    assert back.mechanism == "PLAIN"
+    assert back.locale == "en_US"
+    assert back.client_properties[0].text == "bloodstack-queue"
+    assert back.response.len() == 12
+}
+
+test "amqp tune open and channel fixtures" {
+    let tune = amqp_decode_connection_tune(amqp_method_of(
+        "0100000000000c000a001e07ff00020000003cce")?)?
+    assert tune.channel_max == 2047
+    assert tune.frame_max == 131072
+    assert tune.heartbeat_seconds == 60
+    assert to_hex(amqp_encode_connection_tune_ok(tune)?)
+        == "0100000000000c000a001f07ff00020000003cce"
+    assert amqp_negotiate_limit(0, 2047) == 2047
+    assert amqp_negotiate_limit(100, 0) == 100
+    assert amqp_negotiate_limit(100, 50) == 50
+    assert amqp_negotiate_heartbeat(0, 60) == 0
+    assert amqp_negotiate_heartbeat(30, 60) == 30
+
+    let open = AmqpConnectionOpen { virtual_host: "/" }
+    assert to_hex(amqp_encode_connection_open(open)?) == "01000000000008000a0028012f0000ce"
+    let back = amqp_decode_connection_open(amqp_method_of("01000000000008000a0028012f0000ce")?)?
+    assert back.virtual_host == "/"
+    assert to_hex(amqp_encode_channel_open(1)?) == "010001000000050014000a00ce"
+    amqp_decode_channel_open(amqp_method_of("010001000000050014000a00ce")?)?
+}
+
+test "amqp basic publish and content header fixtures" {
+    let publish = AmqpBasicPublish {
+        exchange: "", routing_key: "jobs", mandatory: true, immediate: false,
+    }
+    assert to_hex(amqp_encode_basic_publish(1, publish)?)
+        == "0100010000000d003c0028000000046a6f627301ce"
+    let back = amqp_decode_basic_publish(amqp_method_of(
+        "0100010000000d003c0028000000046a6f627301ce")?)?
+    assert back.routing_key == "jobs"
+    assert back.mandatory
+    assert !back.immediate
+
+    let props = amqp_empty_properties()
+    props.content_type = .Some("text/plain")
+    props.delivery_mode = .Some(2)
+    props.message_id = .Some("m1")
+    let header = AmqpContentHeader {
+        channel: 1, class_id: AMQP_CLASS_BASIC, body_size: 5, properties: props,
+    }
+    let fixture = "0200010000001d003c0000000000000000000590800a746578742f706c61696e02026d31ce"
+    assert to_hex(amqp_encode_content_header(header)?) == fixture
+    let decoded = amqp_decode_frame(unhex(fixture), 131072)?
+    let back_header = amqp_decode_content_header(decoded.frame)?
+    assert back_header.body_size == 5
+    assert (back_header.properties.content_type ?? "") == "text/plain"
+    assert (back_header.properties.delivery_mode ?? 0) == 2
+    assert (back_header.properties.message_id ?? "") == "m1"
+    assert back_header.properties.priority.is_none()
+}
+
+test "amqp publish message chunks body frames" {
+    let props = amqp_empty_properties()
+    let publish = AmqpBasicPublish {
+        exchange: "", routing_key: "jobs", mandatory: false, immediate: false,
+    }
+    let wire = amqp_encode_publish_message(1, publish, props, std.bytes.of_str("hello world"), 5)?
+    // method, header, then body frames of 5, 5 and 1 bytes.
+    let first = amqp_decode_frame(wire, 131072)?
+    assert first.frame.frame_type == AMQP_FRAME_METHOD
+    let rest = wire.slice(first.consumed, wire.len())
+    let second = amqp_decode_frame(rest, 131072)?
+    assert second.frame.frame_type == AMQP_FRAME_HEADER
+    assert amqp_decode_content_header(second.frame)?.body_size == 11
+    let body = ""
+    let tail = rest.slice(second.consumed, rest.len())
+    loop {
+        if tail.is_empty() { break }
+        let part = amqp_decode_frame(tail, 131072)?
+        assert part.frame.frame_type == AMQP_FRAME_BODY
+        assert part.frame.payload.len() <= 5
+        body.push(std.text.from_utf8_slice(part.frame.payload.view_of())?)
+        tail = tail.slice(part.consumed, tail.len())
+    }
+    assert body == "hello world"
+    // Empty body: method and header only.
+    let empty = amqp_encode_publish_message(1, publish, amqp_empty_properties(),
+        Vec.new<u8>(), 5)?
+    let m = amqp_decode_frame(empty, 131072)?
+    let h = amqp_decode_frame(empty.slice(m.consumed, empty.len()), 131072)?
+    assert m.consumed + h.consumed == empty.len()
+}
+
+test "amqp basic consume deliver ack nack qos fixtures" {
+    let consume = AmqpBasicConsume {
+        queue: "jobs", consumer_tag: "c1", no_local: false, no_ack: false,
+        exclusive: false, no_wait: false,
+        arguments: [amqp_field_i32("x-priority", 5)],
+    }
+    let fixture = "01000100000023003c00140000046a6f627302633100000000100a782d7072696f726974794900000005ce"
+    assert to_hex(amqp_encode_basic_consume(1, consume)?) == fixture
+    let back = amqp_decode_basic_consume(amqp_method_of(fixture)?)?
+    assert back.queue == "jobs"
+    assert back.consumer_tag == "c1"
+    assert back.arguments.len() == 1
+    assert back.arguments[0].number == 5
+
+    let bits = amqp_decode_basic_consume(amqp_method_of(
+        "01000200000011003c00140000046a6f6273000600000000ce")?)?
+    assert bits.no_ack
+    assert bits.exclusive
+    assert !bits.no_local
+    assert bits.consumer_tag == ""
+
+    let deliver = amqp_decode_basic_deliver(amqp_method_of(
+        "01000100000016003c003c026331000000000000002a0100046a6f6273ce")?)?
+    assert deliver.consumer_tag == "c1"
+    assert deliver.delivery_tag == 42
+    assert deliver.redelivered
+    assert deliver.routing_key == "jobs"
+    assert to_hex(amqp_encode_basic_deliver(1, deliver)?)
+        == "01000100000016003c003c026331000000000000002a0100046a6f6273ce"
+
+    assert to_hex(amqp_encode_basic_ack(1, AmqpBasicAck { delivery_tag: 42, multiple: false })?)
+        == "0100010000000d003c0050000000000000002a00ce"
+    let nack = amqp_decode_basic_nack(amqp_method_of(
+        "0100010000000d003c0078000000000000002a03ce")?)?
+    assert nack.delivery_tag == 42
+    assert nack.multiple
+    assert nack.requeue
+
+    let qos = amqp_decode_basic_qos(amqp_method_of("0100010000000b003c000a00000000000a00ce")?)?
+    assert qos.prefetch_count == 10
+    assert !qos.global
+}
+
+test "amqp field table mixed types fixture" {
+    let fixture = "0000005c066e6573746564460000000401617401046c697374410000000b53000000017849fffffffd0570726963654402000030390372617778000000030102ff046e6f6e6556036269676cfffffffed5fa0e0002747354000000006553f100"
+    // Decode through a consume arguments table carrying the fixture,
+    // then re-encode and compare bytes exactly.
+    let consume_args = unhex("0000046a6f62730000")
+    let args = w_cat(consume_args, unhex(fixture))
+    let frame = amqp_encode_method_frame(1, AMQP_CLASS_BASIC, 20, args)?
+    let back = amqp_decode_basic_consume(amqp_decode_method(
+        amqp_decode_frame(frame, 131072)?.frame)?)?
+    assert back.arguments.len() == 7
+    assert back.arguments[0].kind == AMQP_FIELD_TABLE
+    assert back.arguments[0].fields[0].flag
+    assert back.arguments[1].kind == AMQP_FIELD_ARRAY
+    assert back.arguments[1].fields[0].text == "x"
+    assert back.arguments[1].fields[1].number == 0 - 3
+    assert back.arguments[2].kind == AMQP_FIELD_DECIMAL
+    assert back.arguments[2].scale == 2
+    assert back.arguments[2].number == 12345
+    assert back.arguments[3].bytes == [1, 2, 255]
+    assert back.arguments[4].kind == AMQP_FIELD_VOID
+    assert back.arguments[5].number == 0 - 5000000000
+    assert back.arguments[6].number == 1700000000
+    assert to_hex(amqp_encode_table(back.arguments)?) == fixture
+}
+
+test "amqp decoding fails closed" {
+    // Wrong frame-end octet.
+    let bad_end = try { amqp_decode_frame(unhex("08000000000000cf"), 131072)?; true }
+        catch { std.Malformed{..} => false }
+    assert !bad_end
+    // Unknown frame type.
+    let bad_type = try { amqp_decode_frame(unhex("07000100000000ce"), 131072)?; true }
+        catch { std.Malformed{..} => false }
+    assert !bad_type
+    // Heartbeat on a nonzero channel, and with a payload.
+    let bad_hb = try { amqp_decode_frame(unhex("08000100000000ce"), 131072)?; true }
+        catch { std.Malformed{..} => false }
+    assert !bad_hb
+    // Declared payload above the caller's cap.
+    let oversized = try { amqp_decode_frame(unhex("0300010000000568656c6c6fce"), 4)?; true }
+        catch { std.Malformed{..} => false }
+    assert !oversized
+    // Truncated frame.
+    let truncated = try { amqp_decode_frame(unhex("0300010000000568656c"), 131072)?; true }
+        catch { std.Malformed{..} => false }
+    assert !truncated
+    // Trailing bytes after a method's arguments.
+    let trailing = try {
+        let m = amqp_method_of("0100010000000e003c0028000000046a6f62730100ce")?
+        amqp_decode_basic_publish(m)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !trailing
+    // Wrong class/method for the decoder.
+    let wrong = try {
+        let m = amqp_method_of("0100010000000d003c0028000000046a6f627301ce")?
+        amqp_decode_basic_consume(m)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !wrong
+    // Unknown field-table type octet (float) is rejected, not skipped.
+    let bad_field = try {
+        let args = w_cat(unhex("0000046a6f62730000"),
+            unhex("0000000b0161660000000000000000"))
+        let frame = amqp_encode_method_frame(1, AMQP_CLASS_BASIC, 20, args)?
+        amqp_decode_basic_consume(amqp_decode_method(
+            amqp_decode_frame(frame, 131072)?.frame)?)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !bad_field
+    // Reserved property-flag bits set.
+    let bad_flags = try {
+        let frame = amqp_decode_frame(
+            unhex("0200010000000e003c000000000000000000000004ce"), 131072)?
+        amqp_decode_content_header(frame.frame)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !bad_flags
+}
+
+test "amqp encoding validates ranges" {
+    // shortstr longer than 255 bytes.
+    let long_name = ""
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        long_name.push("x")
+        i = i + 1
+    }
+    let too_long = try {
+        amqp_encode_basic_consume(1, AmqpBasicConsume {
+            queue: long_name, consumer_tag: "", no_local: false, no_ack: false,
+            exclusive: false, no_wait: false, arguments: Vec.new<AmqpField>(),
+        })?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !too_long
+    // Basic methods on channel 0, heartbeat shape, small frame_max.
+    let ch0 = try {
+        amqp_encode_basic_ack(0, AmqpBasicAck { delivery_tag: 1, multiple: false })?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !ch0
+    let small_frame = try {
+        amqp_encode_connection_tune_ok(AmqpConnectionTune {
+            channel_max: 0, frame_max: 1024, heartbeat_seconds: 0,
+        })?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !small_frame
+}
+
+test "kafka varint fixtures" {
+    assert to_hex(kafka_encode_varint(0)) == "00"
+    assert to_hex(kafka_encode_varint(0 - 1)) == "01"
+    assert to_hex(kafka_encode_varint(63)) == "7e"
+    assert to_hex(kafka_encode_varint(64)) == "8001"
+    assert to_hex(kafka_encode_varint(0 - 65)) == "8101"
+    assert to_hex(kafka_encode_varint(300)) == "d804"
+    assert to_hex(kafka_encode_varint(0 - 300)) == "d704"
+    assert to_hex(kafka_encode_varint(2147483647)) == "feffffff0f"
+    assert to_hex(kafka_encode_varint(0 - 2147483648)) == "ffffffff0f"
+    assert kafka_decode_varint(unhex("d804"))?.value == 300
+    assert kafka_decode_varint(unhex("ffffffff0f"))?.value == 0 - 2147483648
+    let overlong = try {
+        kafka_decode_varint(unhex("80808080808080808080808001"))?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !overlong
+}
+
+test "kafka request framing fixtures" {
+    // Non-flexible header v1: ApiVersions v0, correlation 1, client "c".
+    let header = KafkaRequestHeader {
+        api_key: KAFKA_API_API_VERSIONS, api_version: 0, correlation_id: 1,
+        client_id: .Some("c"), flexible: false,
+    }
+    assert to_hex(kafka_encode_request_frame(header, Vec.new<u8>())?)
+        == "0000000b0012000000000001000163"
+    let back = kafka_decode_request_frame(unhex("0000000b0012000000000001000163"), false, 1048576)?
+    assert back.header.api_key == 18
+    assert back.header.correlation_id == 1
+    assert (back.header.client_id ?? "") == "c"
+    assert back.consumed == 15
+    assert back.body.is_empty()
+}
+
+test "kafka metadata request v9 fixtures" {
+    let req = KafkaMetadataRequest {
+        topics: .Some(["jobs"]),
+        allow_auto_topic_creation: false,
+        include_cluster_authorized_operations: false,
+        include_topic_authorized_operations: false,
+    }
+    let fixture = "0000002600030009000000070010626c6f6f64737461636b2d71756575650002056a6f62730000000000"
+    assert to_hex(kafka_encode_metadata_request_v9(7, .Some("bloodstack-queue"), req)?) == fixture
+    let decoded = kafka_decode_metadata_request_v9(unhex(fixture), 1048576)?
+    assert decoded.header.correlation_id == 7
+    let body = kafka_decode_metadata_request_v9_body(decoded.body)?
+    assert (body.topics ?? Vec.new<str>()).len() == 1
+    assert (body.topics ?? Vec.new<str>())[0] == "jobs"
+    assert !body.allow_auto_topic_creation
+
+    // Null topic array (all topics), null client id, auto-create on.
+    let all = KafkaMetadataRequest {
+        topics: .None,
+        allow_auto_topic_creation: true,
+        include_cluster_authorized_operations: false,
+        include_topic_authorized_operations: false,
+    }
+    let fixture2 = "000000100003000900000008ffff000001000000"
+    assert to_hex(kafka_encode_metadata_request_v9(8, .None, all)?) == fixture2
+    let decoded2 = kafka_decode_metadata_request_v9(unhex(fixture2), 1048576)?
+    assert decoded2.header.client_id.is_none()
+    let body2 = kafka_decode_metadata_request_v9_body(decoded2.body)?
+    assert body2.topics.is_none()
+    assert body2.allow_auto_topic_creation
+}
+
+test "kafka metadata response v9 fixture" {
+    let fixture = "0000005a00000007000000000002000000000a6c6f63616c686f73740000238400000a636c75737465722d3100000000020000056a6f62730002000000000000000000000000000302000000000200000000010080000000008000000000"
+    let decoded = kafka_decode_metadata_response_v9(unhex(fixture), 1048576)?
+    assert decoded.correlation_id == 7
+    assert decoded.consumed == unhex(fixture).len()
+    let resp = decoded.response
+    assert resp.throttle_time_ms == 0
+    assert resp.brokers.len() == 1
+    assert resp.brokers[0].node_id == 0
+    assert resp.brokers[0].host == "localhost"
+    assert resp.brokers[0].port == 9092
+    assert resp.brokers[0].rack.is_none()
+    assert (resp.cluster_id ?? "") == "cluster-1"
+    assert resp.controller_id == 0
+    assert resp.topics.len() == 1
+    assert resp.topics[0].name == "jobs"
+    assert !resp.topics[0].is_internal
+    assert resp.topics[0].partitions.len() == 1
+    let part = resp.topics[0].partitions[0]
+    assert part.leader_id == 0
+    assert part.leader_epoch == 3
+    assert part.replica_nodes == [0]
+    assert part.isr_nodes == [0]
+    assert part.offline_replicas.is_empty()
+    assert resp.topics[0].topic_authorized_operations == 0 - 2147483648
+    assert resp.cluster_authorized_operations == 0 - 2147483648
+    // Re-encoding the decoded value reproduces the fixture exactly.
+    assert to_hex(kafka_encode_metadata_response_v9(7, resp)?) == fixture
+}
+
+test "kafka tagged fields are skipped on decode" {
+    // Metadata request body with an unknown tagged field (tag 5,
+    // two payload bytes) in the trailing section.
+    let body = unhex("02056a6f627300000000010502aabb")
+    let req = kafka_decode_metadata_request_v9_body(body)?
+    assert (req.topics ?? Vec.new<str>())[0] == "jobs"
+    // Out-of-order tags are rejected.
+    let bad_order = try {
+        kafka_decode_metadata_request_v9_body(unhex("02056a6f627300000000020500020100"))?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !bad_order
+    // A tagged field claiming more bytes than remain is rejected.
+    let overrun = try {
+        kafka_decode_metadata_request_v9_body(unhex("02056a6f62730000000001050aaabb"))?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !overrun
+}
+
+test "kafka decoding fails closed" {
+    // Negative frame size.
+    let negative = try { kafka_decode_response_frame(unhex("ffffffff"), true, 1048576)?; true }
+        catch { std.Malformed{..} => false }
+    assert !negative
+    // Declared size above the caller's cap.
+    let oversized = try {
+        kafka_decode_metadata_response_v9(unhex(
+            "0000005a00000007000000000002000000000a6c6f63616c686f73740000238400000a636c75737465722d3100000000020000056a6f62730002000000000000000000000000000302000000000200000000010080000000008000000000"), 16)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !oversized
+    // Truncated frame.
+    let truncated = try {
+        kafka_decode_metadata_request_v9(unhex("0000002600030009000000070010"), 1048576)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !truncated
+    // Wrong api version for the metadata decoder.
+    let wrong_version = try {
+        kafka_decode_metadata_request_v9(unhex(
+            "0000002600030008000000070010626c6f6f64737461636b2d71756575650002056a6f62730000000000"), 1048576)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !wrong_version
+    // Null compact array where brokers must be present.
+    let null_brokers = try {
+        kafka_decode_metadata_response_v9_body(unhex("0000000000"))?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !null_brokers
+    // Trailing bytes after a metadata response body.
+    let trailing = try {
+        let body = kafka_encode_metadata_response_v9_body(KafkaMetadataResponse {
+            throttle_time_ms: 0,
+            brokers: Vec.new<KafkaBroker>(),
+            cluster_id: .None,
+            controller_id: 0 - 1,
+            topics: Vec.new<KafkaTopicMetadata>(),
+            cluster_authorized_operations: 0 - 2147483648,
+        })?
+        body.push(0)
+        kafka_decode_metadata_response_v9_body(body)?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !trailing
+    // Invalid UTF-8 in a compact string.
+    let bad_utf8 = try {
+        kafka_decode_metadata_request_v9_body(unhex("0202ff0000000000"))?
+        true
+    } catch { std.Malformed{..} => false }
+    assert !bad_utf8
+}

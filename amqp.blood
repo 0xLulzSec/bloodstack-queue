@@ -1,0 +1,1078 @@
+namespace bloodstack_queue
+
+// AMQP 0-9-1 wire codec: protocol header, frames, the connection and
+// channel handshakes, and the basic class (publish / consume / deliver
+// and friends) with content header properties and field tables.
+//
+// This is a codec only: it turns values into bytes and bytes back into
+// values. It opens no socket, runs no handshake state machine and
+// tracks no channels; a caller owns the transport and the sequencing
+// (protocol header, connection.start/start-ok, tune/tune-ok, open,
+// then channel.open before basic methods on that channel).
+//
+// Wire layout recap (all integers big-endian):
+//   protocol header: "AMQP" 0 0 9 1
+//   frame: type:u8 channel:u16 size:u32 payload[size] 0xCE
+//     type 1 = method, 2 = content header, 3 = content body,
+//     8 = heartbeat (channel 0, empty payload)
+//   method payload: class-id:u16 method-id:u16 arguments...
+//   content header payload: class-id:u16 weight:u16 body-size:u64
+//     property-flags:u16... properties in flag order
+//   shortstr: u8 length + bytes (at most 255 bytes)
+//   longstr: u32 length + bytes
+//   table: u32 byte length + entries of name:shortstr type:u8 value
+//   consecutive bit fields pack into one octet, first bit lowest.
+
+pub const AMQP_FRAME_METHOD: u64 = 1
+pub const AMQP_FRAME_HEADER: u64 = 2
+pub const AMQP_FRAME_BODY: u64 = 3
+pub const AMQP_FRAME_HEARTBEAT: u64 = 8
+
+pub const AMQP_CLASS_CONNECTION: u64 = 10
+pub const AMQP_CLASS_CHANNEL: u64 = 20
+pub const AMQP_CLASS_BASIC: u64 = 60
+
+// Field-table value kinds, named by their wire type octet.
+pub const AMQP_FIELD_LONGSTR: u64 = 83
+pub const AMQP_FIELD_INT8: u64 = 98
+pub const AMQP_FIELD_INT16: u64 = 115
+pub const AMQP_FIELD_INT32: u64 = 73
+pub const AMQP_FIELD_INT64: u64 = 108
+pub const AMQP_FIELD_BOOL: u64 = 116
+pub const AMQP_FIELD_TIMESTAMP: u64 = 84
+pub const AMQP_FIELD_DECIMAL: u64 = 68
+pub const AMQP_FIELD_TABLE: u64 = 70
+pub const AMQP_FIELD_ARRAY: u64 = 65
+pub const AMQP_FIELD_BYTES: u64 = 120
+pub const AMQP_FIELD_VOID: u64 = 86
+
+pub struct AmqpFrame {
+    pub frame_type: u64
+    pub channel: u64
+    pub payload: Vec<u8>
+}
+
+pub struct AmqpDecodedFrame {
+    pub frame: AmqpFrame
+    // Bytes consumed from the input, so a caller buffering a stream can
+    // keep any remainder for the next frame.
+    pub consumed: u64
+}
+
+pub struct AmqpMethod {
+    pub channel: u64
+    pub class_id: u64
+    pub method_id: u64
+    pub args: Vec<u8>
+}
+
+// One field-table entry. Which member carries the value depends on
+// kind: text for LONGSTR, number for the integer kinds / TIMESTAMP
+// (seconds since the epoch) / DECIMAL (with scale), flag for BOOL,
+// bytes for BYTES, fields for TABLE (named entries) and ARRAY
+// (entries with an empty name). VOID carries nothing.
+pub struct AmqpField {
+    pub name: str
+    pub kind: u64
+    pub text: str
+    pub number: i64
+    pub flag: bool
+    pub scale: u64
+    pub bytes: Vec<u8>
+    pub fields: Vec<AmqpField>
+}
+
+pub fn amqp_field_str(name: str, text: str) -> AmqpField {
+    AmqpField { name: name.clone(), kind: AMQP_FIELD_LONGSTR, text: text.clone(),
+        number: 0, flag: false, scale: 0, bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() }
+}
+
+pub fn amqp_field_i32(name: str, number: i64) -> AmqpField {
+    AmqpField { name: name.clone(), kind: AMQP_FIELD_INT32, text: "",
+        number: number, flag: false, scale: 0, bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() }
+}
+
+pub fn amqp_field_i64(name: str, number: i64) -> AmqpField {
+    AmqpField { name: name.clone(), kind: AMQP_FIELD_INT64, text: "",
+        number: number, flag: false, scale: 0, bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() }
+}
+
+pub fn amqp_field_bool(name: str, flag: bool) -> AmqpField {
+    AmqpField { name: name.clone(), kind: AMQP_FIELD_BOOL, text: "",
+        number: 0, flag: flag, scale: 0, bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() }
+}
+
+// ---------- frames ----------
+
+pub fn amqp_protocol_header() -> Vec<u8> {
+    [65, 77, 81, 80, 0, 0, 9, 1]
+}
+
+fn amqp_check_frame_shape(frame_type: u64, channel: u64, payload_len: u64) fails { std.Malformed } {
+    w_check(frame_type == AMQP_FRAME_METHOD || frame_type == AMQP_FRAME_HEADER
+        || frame_type == AMQP_FRAME_BODY || frame_type == AMQP_FRAME_HEARTBEAT)?
+    w_check(channel <= 65535)?
+    if frame_type == AMQP_FRAME_HEARTBEAT {
+        w_check(channel == 0 && payload_len == 0)?
+    }
+    if frame_type == AMQP_FRAME_HEADER || frame_type == AMQP_FRAME_BODY {
+        w_check(channel != 0)?
+    }
+}
+
+pub fn amqp_encode_frame(frame_type: u64, channel: u64, payload: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    amqp_check_frame_shape(frame_type, channel, payload.len())?
+    let out = w_u8(frame_type)?
+    out = w_cat(out, w_u16(channel)?)
+    out = w_cat(out, w_u32(payload.len())?)
+    out = w_cat(out, payload)
+    out.push(206)
+    out
+}
+
+pub fn amqp_encode_heartbeat() -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_frame(AMQP_FRAME_HEARTBEAT, 0, Vec.new<u8>())?
+}
+
+// Decode one frame from the front of data. max_payload bounds the
+// declared payload size (callers pass the negotiated frame-max minus
+// the 8 frame overhead bytes, or any stricter cap); a frame declaring
+// more is rejected before its bytes are trusted. Input shorter than
+// the declared frame is rejected too: buffer more stream bytes and
+// retry, this codec never returns a partial frame.
+pub fn amqp_decode_frame(data: Vec<u8>, max_payload: u64) -> AmqpDecodedFrame fails { std.Malformed } {
+    let r = WireReader.new(data)
+    let frame_type = r.u8()?
+    let channel = r.u16()?
+    let size = r.u32()?
+    w_check(size <= max_payload)?
+    amqp_check_frame_shape(frame_type, channel, size)?
+    let payload = r.bytes(size)?
+    let end = r.u8()?
+    w_check(end == 206)?
+    AmqpDecodedFrame {
+        frame: AmqpFrame { frame_type: frame_type, channel: channel, payload: payload },
+        consumed: r.pos,
+    }
+}
+
+// ---------- primitive fields ----------
+
+fn amqp_shortstr(s: str) -> Vec<u8> fails { std.Malformed } {
+    w_check(s.len() <= 255)?
+    w_cat(w_u8(s.len())?, std.bytes.of_str(s))
+}
+
+fn amqp_longstr(s: str) -> Vec<u8> fails { std.Malformed } {
+    w_cat(w_u32(s.len())?, std.bytes.of_str(s))
+}
+
+fn amqp_longbytes(data: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    w_cat(w_u32(data.len())?, data)
+}
+
+fn WireReader.amqp_shortstr(mut r: WireReader) -> str fails { std.Malformed } {
+    let n = r.u8()?
+    r.text(n)?
+}
+
+fn WireReader.amqp_longstr(mut r: WireReader) -> str fails { std.Malformed } {
+    let n = r.u32()?
+    r.text(n)?
+}
+
+fn WireReader.amqp_bits(mut r: WireReader, count: u64) -> Vec<bool> fails { std.Malformed } {
+    w_check(count >= 1 && count <= 8)?
+    let octet = r.u8()?
+    // Bits above the declared fields must be zero, as encoders write.
+    w_check(octet >> count == 0)?
+    let out = Vec.new<bool>()
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        out.push((octet >> i) % 2 == 1)
+        i = i + 1
+    }
+    out
+}
+
+fn amqp_bits(values: Vec<bool>) -> Vec<u8> fails { std.Malformed } {
+    w_check(values.len() >= 1 && values.len() <= 8)?
+    let octet: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= values.len() { break }
+        if values[i] { octet = octet + (1 << i) }
+        i = i + 1
+    }
+    [octet.to_u8()]
+}
+
+// ---------- field tables ----------
+
+fn amqp_encode_field_value(f: AmqpField, depth: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(depth <= 16)?
+    if f.kind == AMQP_FIELD_LONGSTR { return amqp_longstr(f.text)? }
+    if f.kind == AMQP_FIELD_INT8 {
+        w_check(f.number >= 0 - 128 && f.number <= 127)?
+        if f.number < 0 { return w_u8((f.number + 256).to_u64())? }
+        return w_u8(f.number.to_u64())?
+    }
+    if f.kind == AMQP_FIELD_INT16 { return w_i16(f.number)? }
+    if f.kind == AMQP_FIELD_INT32 { return w_i32(f.number)? }
+    if f.kind == AMQP_FIELD_INT64 {
+        if f.number < 0 {
+            // Two's complement via the unsigned view of the magnitude.
+            let mag = (0 - (f.number + 1)).to_u64()
+            return w_u64(18446744073709551615 - mag)
+        }
+        return w_u64(f.number.to_u64())
+    }
+    if f.kind == AMQP_FIELD_BOOL { return w_bool(f.flag) }
+    if f.kind == AMQP_FIELD_TIMESTAMP {
+        w_check(f.number >= 0)?
+        return w_u64(f.number.to_u64())
+    }
+    if f.kind == AMQP_FIELD_DECIMAL {
+        let out = w_u8(f.scale)?
+        return w_cat(out, w_i32(f.number)?)
+    }
+    if f.kind == AMQP_FIELD_TABLE { return amqp_encode_table_depth(f.fields, depth + 1)? }
+    if f.kind == AMQP_FIELD_ARRAY {
+        let body = Vec.new<u8>()
+        for item in f.fields {
+            body = w_cat(body, w_u8(item.kind)?)
+            body = w_cat(body, amqp_encode_field_value(item, depth + 1)?)
+        }
+        return w_cat(w_u32(body.len())?, body)
+    }
+    if f.kind == AMQP_FIELD_BYTES { return amqp_longbytes(f.bytes)? }
+    if f.kind == AMQP_FIELD_VOID { return Vec.new<u8>() }
+    fail std.Malformed { at: 0 }
+}
+
+fn amqp_encode_table_depth(fields: Vec<AmqpField>, depth: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(depth <= 16)?
+    let body = Vec.new<u8>()
+    for f in fields {
+        body = w_cat(body, amqp_shortstr(f.name)?)
+        body = w_cat(body, w_u8(f.kind)?)
+        body = w_cat(body, amqp_encode_field_value(f, depth)?)
+    }
+    w_cat(w_u32(body.len())?, body)
+}
+
+pub fn amqp_encode_table(fields: Vec<AmqpField>) -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_table_depth(fields, 0)?
+}
+
+fn WireReader.amqp_field_value(mut r: WireReader, kind: u64, depth: u64) -> AmqpField fails { std.Malformed } {
+    w_check(depth <= 16)?
+    let f = AmqpField { name: "", kind: kind, text: "", number: 0, flag: false,
+        scale: 0, bytes: Vec.new<u8>(), fields: Vec.new<AmqpField>() }
+    if kind == AMQP_FIELD_LONGSTR { f.text = r.amqp_longstr()?; return f }
+    if kind == AMQP_FIELD_INT8 {
+        let v = r.u8()?
+        f.number = if v >= 128 { v.to_i64() - 256 } else { v.to_i64() }
+        return f
+    }
+    if kind == AMQP_FIELD_INT16 { f.number = r.i16()?; return f }
+    if kind == AMQP_FIELD_INT32 { f.number = r.i32()?; return f }
+    if kind == AMQP_FIELD_INT64 {
+        let v = r.u64()?
+        if v >= 9223372036854775808 {
+            f.number = 0 - (18446744073709551615 - v).to_i64() - 1
+        } else {
+            f.number = v.to_i64()
+        }
+        return f
+    }
+    if kind == AMQP_FIELD_BOOL {
+        let v = r.u8()?
+        w_check(v == 0 || v == 1)?
+        f.flag = v == 1
+        return f
+    }
+    if kind == AMQP_FIELD_TIMESTAMP {
+        let v = r.u64()?
+        w_check(v <= 9223372036854775807)?
+        f.number = v.to_i64()
+        return f
+    }
+    if kind == AMQP_FIELD_DECIMAL {
+        f.scale = r.u8()?
+        f.number = r.i32()?
+        return f
+    }
+    if kind == AMQP_FIELD_TABLE { f.fields = r.amqp_table(depth + 1)?; return f }
+    if kind == AMQP_FIELD_ARRAY {
+        let n = r.u32()?
+        w_check(n <= r.remaining())?
+        let end = r.pos + n
+        loop {
+            if r.pos == end { break }
+            w_check(r.pos < end)?
+            let item_kind = r.u8()?
+            let item = r.amqp_field_value(item_kind, depth + 1)?
+            f.fields.push(item)
+        }
+        return f
+    }
+    if kind == AMQP_FIELD_BYTES {
+        let n = r.u32()?
+        f.bytes = r.bytes(n)?
+        return f
+    }
+    if kind == AMQP_FIELD_VOID { return f }
+    // Float/double and any other type octet are rejected, not skipped:
+    // an unknown value has no known length to skip over safely.
+    fail std.Malformed { at: r.pos }
+}
+
+fn WireReader.amqp_table(mut r: WireReader, depth: u64) -> Vec<AmqpField> fails { std.Malformed } {
+    w_check(depth <= 16)?
+    let n = r.u32()?
+    w_check(n <= r.remaining())?
+    let end = r.pos + n
+    let out = Vec.new<AmqpField>()
+    loop {
+        if r.pos == end { break }
+        w_check(r.pos < end)?
+        let name = r.amqp_shortstr()?
+        let kind = r.u8()?
+        let f = r.amqp_field_value(kind, depth)?
+        f.name = name
+        out.push(f)
+    }
+    w_check(r.pos == end)?
+    out
+}
+
+// ---------- method frames ----------
+
+pub fn amqp_encode_method_frame(channel: u64, class_id: u64, method_id: u64, args: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    let payload = w_u16(class_id)?
+    payload = w_cat(payload, w_u16(method_id)?)
+    payload = w_cat(payload, args)
+    amqp_encode_frame(AMQP_FRAME_METHOD, channel, payload)?
+}
+
+pub fn amqp_decode_method(frame: AmqpFrame) -> AmqpMethod fails { std.Malformed } {
+    w_check(frame.frame_type == AMQP_FRAME_METHOD)?
+    let r = WireReader.new(frame.payload)
+    let class_id = r.u16()?
+    let method_id = r.u16()?
+    AmqpMethod {
+        channel: frame.channel,
+        class_id: class_id,
+        method_id: method_id,
+        args: r.bytes(r.remaining())?,
+    }
+}
+
+fn amqp_args_reader(m: AmqpMethod, class_id: u64, method_id: u64) -> WireReader fails { std.Malformed } {
+    w_check(m.class_id == class_id && m.method_id == method_id)?
+    WireReader.new(m.args)
+}
+
+// ---------- connection class (10) ----------
+
+pub struct AmqpConnectionStart {
+    pub version_major: u64
+    pub version_minor: u64
+    pub server_properties: Vec<AmqpField>
+    pub mechanisms: str
+    pub locales: str
+}
+
+pub fn amqp_encode_connection_start(channel: u64, s: AmqpConnectionStart) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel == 0)?
+    let args = w_u8(s.version_major)?
+    args = w_cat(args, w_u8(s.version_minor)?)
+    args = w_cat(args, amqp_encode_table(s.server_properties)?)
+    args = w_cat(args, amqp_longstr(s.mechanisms)?)
+    args = w_cat(args, amqp_longstr(s.locales)?)
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 10, args)?
+}
+
+pub fn amqp_decode_connection_start(m: AmqpMethod) -> AmqpConnectionStart fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, 10)?
+    let out = AmqpConnectionStart {
+        version_major: r.u8()?,
+        version_minor: r.u8()?,
+        server_properties: r.amqp_table(0)?,
+        mechanisms: r.amqp_longstr()?,
+        locales: r.amqp_longstr()?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub struct AmqpConnectionStartOk {
+    pub client_properties: Vec<AmqpField>
+    pub mechanism: str
+    // SASL response; for PLAIN this is "\0<user>\0<password>".
+    pub response: str
+    pub locale: str
+}
+
+pub fn amqp_plain_response(user: str, password: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    b.push_str(user)
+    b.push_byte(0)
+    b.push_str(password)
+    b.to_str() ?? ""
+}
+
+pub fn amqp_encode_connection_start_ok(s: AmqpConnectionStartOk) -> Vec<u8> fails { std.Malformed } {
+    let args = amqp_encode_table(s.client_properties)?
+    args = w_cat(args, amqp_shortstr(s.mechanism)?)
+    args = w_cat(args, amqp_longstr(s.response)?)
+    args = w_cat(args, amqp_shortstr(s.locale)?)
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 11, args)?
+}
+
+pub fn amqp_decode_connection_start_ok(m: AmqpMethod) -> AmqpConnectionStartOk fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, 11)?
+    let out = AmqpConnectionStartOk {
+        client_properties: r.amqp_table(0)?,
+        mechanism: r.amqp_shortstr()?,
+        response: r.amqp_longstr()?,
+        locale: r.amqp_shortstr()?,
+    }
+    r.expect_end()?
+    out
+}
+
+@derive(Copy)
+pub struct AmqpConnectionTune {
+    pub channel_max: u64
+    pub frame_max: u64
+    pub heartbeat_seconds: u64
+}
+
+fn amqp_tune_args(t: AmqpConnectionTune) -> Vec<u8> fails { std.Malformed } {
+    // A nonzero frame_max below the 4096 minimum is not negotiable.
+    w_check(t.frame_max == 0 || t.frame_max >= 4096)?
+    let args = w_u16(t.channel_max)?
+    args = w_cat(args, w_u32(t.frame_max)?)
+    args = w_cat(args, w_u16(t.heartbeat_seconds)?)
+    args
+}
+
+pub fn amqp_encode_connection_tune(t: AmqpConnectionTune) -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 30, amqp_tune_args(t)?)?
+}
+
+pub fn amqp_encode_connection_tune_ok(t: AmqpConnectionTune) -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 31, amqp_tune_args(t)?)?
+}
+
+fn amqp_decode_tune(m: AmqpMethod, method_id: u64) -> AmqpConnectionTune fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, method_id)?
+    let out = AmqpConnectionTune {
+        channel_max: r.u16()?,
+        frame_max: r.u32()?,
+        heartbeat_seconds: r.u16()?,
+    }
+    r.expect_end()?
+    w_check(out.frame_max == 0 || out.frame_max >= 4096)?
+    out
+}
+
+pub fn amqp_decode_connection_tune(m: AmqpMethod) -> AmqpConnectionTune fails { std.Malformed } {
+    amqp_decode_tune(m, 30)?
+}
+
+pub fn amqp_decode_connection_tune_ok(m: AmqpMethod) -> AmqpConnectionTune fails { std.Malformed } {
+    amqp_decode_tune(m, 31)?
+}
+
+// Negotiate one tune value the way the handshake specifies: the lower
+// of the two proposals, with zero meaning "no limit" for channel_max
+// and frame_max (a zero on either side yields the other side), and
+// zero heartbeat on either side disabling heartbeats.
+pub fn amqp_negotiate_limit(client: u64, server: u64) -> u64 {
+    if client == 0 { return server }
+    if server == 0 { return client }
+    if client < server { client } else { server }
+}
+
+pub fn amqp_negotiate_heartbeat(client: u64, server: u64) -> u64 {
+    if client == 0 || server == 0 { return 0 }
+    if client < server { client } else { server }
+}
+
+pub struct AmqpConnectionOpen {
+    pub virtual_host: str
+}
+
+pub fn amqp_encode_connection_open(o: AmqpConnectionOpen) -> Vec<u8> fails { std.Malformed } {
+    let args = amqp_shortstr(o.virtual_host)?
+    args = w_cat(args, amqp_shortstr("")?)
+    args = w_cat(args, amqp_bits([false])?)
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 40, args)?
+}
+
+pub fn amqp_decode_connection_open(m: AmqpMethod) -> AmqpConnectionOpen fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, 40)?
+    let vhost = r.amqp_shortstr()?
+    let reserved = r.amqp_shortstr()?
+    w_check(reserved.is_empty())?
+    let bits = r.amqp_bits(1)?
+    w_check(!bits[0])?
+    r.expect_end()?
+    AmqpConnectionOpen { virtual_host: vhost }
+}
+
+pub fn amqp_encode_connection_open_ok() -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 41, amqp_shortstr("")?)?
+}
+
+pub fn amqp_decode_connection_open_ok(m: AmqpMethod) fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, 41)?
+    let reserved = r.amqp_shortstr()?
+    w_check(reserved.is_empty())?
+    r.expect_end()?
+}
+
+pub struct AmqpClose {
+    pub reply_code: u64
+    pub reply_text: str
+    pub class_id: u64
+    pub method_id: u64
+}
+
+fn amqp_close_args(c: AmqpClose) -> Vec<u8> fails { std.Malformed } {
+    let args = w_u16(c.reply_code)?
+    args = w_cat(args, amqp_shortstr(c.reply_text)?)
+    args = w_cat(args, w_u16(c.class_id)?)
+    args = w_cat(args, w_u16(c.method_id)?)
+    args
+}
+
+fn amqp_decode_close(m: AmqpMethod, class_id: u64, method_id: u64) -> AmqpClose fails { std.Malformed } {
+    let r = amqp_args_reader(m, class_id, method_id)?
+    let out = AmqpClose {
+        reply_code: r.u16()?,
+        reply_text: r.amqp_shortstr()?,
+        class_id: r.u16()?,
+        method_id: r.u16()?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_connection_close(c: AmqpClose) -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 50, amqp_close_args(c)?)?
+}
+
+pub fn amqp_decode_connection_close(m: AmqpMethod) -> AmqpClose fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    amqp_decode_close(m, AMQP_CLASS_CONNECTION, 50)?
+}
+
+pub fn amqp_encode_connection_close_ok() -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 51, Vec.new<u8>())?
+}
+
+pub fn amqp_decode_connection_close_ok(m: AmqpMethod) fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, 51)?
+    r.expect_end()?
+}
+
+// ---------- channel class (20) ----------
+
+pub fn amqp_encode_channel_open(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_CHANNEL, 10, amqp_shortstr("")?)?
+}
+
+pub fn amqp_decode_channel_open(m: AmqpMethod) fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CHANNEL, 10)?
+    w_check(r.amqp_shortstr()?.is_empty())?
+    r.expect_end()?
+}
+
+pub fn amqp_encode_channel_open_ok(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_CHANNEL, 11, amqp_longstr("")?)?
+}
+
+pub fn amqp_decode_channel_open_ok(m: AmqpMethod) fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CHANNEL, 11)?
+    w_check(r.amqp_longstr()?.is_empty())?
+    r.expect_end()?
+}
+
+pub fn amqp_encode_channel_close(channel: u64, c: AmqpClose) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_CHANNEL, 40, amqp_close_args(c)?)?
+}
+
+pub fn amqp_decode_channel_close(m: AmqpMethod) -> AmqpClose fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    amqp_decode_close(m, AMQP_CLASS_CHANNEL, 40)?
+}
+
+pub fn amqp_encode_channel_close_ok(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_CHANNEL, 41, Vec.new<u8>())?
+}
+
+pub fn amqp_decode_channel_close_ok(m: AmqpMethod) fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CHANNEL, 41)?
+    r.expect_end()?
+}
+
+// ---------- basic class (60) ----------
+
+@derive(Copy)
+pub struct AmqpBasicQos {
+    pub prefetch_size: u64
+    pub prefetch_count: u64
+    pub global: bool
+}
+
+pub fn amqp_encode_basic_qos(channel: u64, q: AmqpBasicQos) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u32(q.prefetch_size)?
+    args = w_cat(args, w_u16(q.prefetch_count)?)
+    args = w_cat(args, amqp_bits([q.global])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 10, args)?
+}
+
+pub fn amqp_decode_basic_qos(m: AmqpMethod) -> AmqpBasicQos fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 10)?
+    let out = AmqpBasicQos {
+        prefetch_size: r.u32()?,
+        prefetch_count: r.u16()?,
+        global: r.amqp_bits(1)?[0],
+    }
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_basic_qos_ok(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 11, Vec.new<u8>())?
+}
+
+pub fn amqp_decode_basic_qos_ok(m: AmqpMethod) fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 11)?
+    r.expect_end()?
+}
+
+pub struct AmqpBasicConsume {
+    pub queue: str
+    // Empty asks the broker to generate a tag, returned in consume-ok.
+    pub consumer_tag: str
+    pub no_local: bool
+    pub no_ack: bool
+    pub exclusive: bool
+    pub no_wait: bool
+    pub arguments: Vec<AmqpField>
+}
+
+pub fn amqp_encode_basic_consume(channel: u64, c: AmqpBasicConsume) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(c.queue)?)
+    args = w_cat(args, amqp_shortstr(c.consumer_tag)?)
+    args = w_cat(args, amqp_bits([c.no_local, c.no_ack, c.exclusive, c.no_wait])?)
+    args = w_cat(args, amqp_encode_table(c.arguments)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 20, args)?
+}
+
+pub fn amqp_decode_basic_consume(m: AmqpMethod) -> AmqpBasicConsume fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 20)?
+    w_check(r.u16()? == 0)?
+    let queue = r.amqp_shortstr()?
+    let tag = r.amqp_shortstr()?
+    let bits = r.amqp_bits(4)?
+    let out = AmqpBasicConsume {
+        queue: queue,
+        consumer_tag: tag,
+        no_local: bits[0],
+        no_ack: bits[1],
+        exclusive: bits[2],
+        no_wait: bits[3],
+        arguments: r.amqp_table(0)?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_basic_consume_ok(channel: u64, consumer_tag: str) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 21, amqp_shortstr(consumer_tag)?)?
+}
+
+pub fn amqp_decode_basic_consume_ok(m: AmqpMethod) -> str fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 21)?
+    let tag = r.amqp_shortstr()?
+    r.expect_end()?
+    tag
+}
+
+pub struct AmqpBasicCancel {
+    pub consumer_tag: str
+    pub no_wait: bool
+}
+
+pub fn amqp_encode_basic_cancel(channel: u64, c: AmqpBasicCancel) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = amqp_shortstr(c.consumer_tag)?
+    args = w_cat(args, amqp_bits([c.no_wait])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 30, args)?
+}
+
+pub fn amqp_decode_basic_cancel(m: AmqpMethod) -> AmqpBasicCancel fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 30)?
+    let out = AmqpBasicCancel {
+        consumer_tag: r.amqp_shortstr()?,
+        no_wait: r.amqp_bits(1)?[0],
+    }
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_basic_cancel_ok(channel: u64, consumer_tag: str) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 31, amqp_shortstr(consumer_tag)?)?
+}
+
+pub fn amqp_decode_basic_cancel_ok(m: AmqpMethod) -> str fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 31)?
+    let tag = r.amqp_shortstr()?
+    r.expect_end()?
+    tag
+}
+
+pub struct AmqpBasicPublish {
+    pub exchange: str
+    pub routing_key: str
+    pub mandatory: bool
+    pub immediate: bool
+}
+
+pub fn amqp_encode_basic_publish(channel: u64, p: AmqpBasicPublish) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(p.exchange)?)
+    args = w_cat(args, amqp_shortstr(p.routing_key)?)
+    args = w_cat(args, amqp_bits([p.mandatory, p.immediate])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 40, args)?
+}
+
+pub fn amqp_decode_basic_publish(m: AmqpMethod) -> AmqpBasicPublish fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 40)?
+    w_check(r.u16()? == 0)?
+    let exchange = r.amqp_shortstr()?
+    let routing_key = r.amqp_shortstr()?
+    let bits = r.amqp_bits(2)?
+    r.expect_end()?
+    AmqpBasicPublish {
+        exchange: exchange,
+        routing_key: routing_key,
+        mandatory: bits[0],
+        immediate: bits[1],
+    }
+}
+
+pub struct AmqpBasicReturn {
+    pub reply_code: u64
+    pub reply_text: str
+    pub exchange: str
+    pub routing_key: str
+}
+
+pub fn amqp_encode_basic_return(channel: u64, v: AmqpBasicReturn) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(v.reply_code)?
+    args = w_cat(args, amqp_shortstr(v.reply_text)?)
+    args = w_cat(args, amqp_shortstr(v.exchange)?)
+    args = w_cat(args, amqp_shortstr(v.routing_key)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 50, args)?
+}
+
+pub fn amqp_decode_basic_return(m: AmqpMethod) -> AmqpBasicReturn fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 50)?
+    let out = AmqpBasicReturn {
+        reply_code: r.u16()?,
+        reply_text: r.amqp_shortstr()?,
+        exchange: r.amqp_shortstr()?,
+        routing_key: r.amqp_shortstr()?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub struct AmqpBasicDeliver {
+    pub consumer_tag: str
+    pub delivery_tag: u64
+    pub redelivered: bool
+    pub exchange: str
+    pub routing_key: str
+}
+
+pub fn amqp_encode_basic_deliver(channel: u64, d: AmqpBasicDeliver) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = amqp_shortstr(d.consumer_tag)?
+    args = w_cat(args, w_u64(d.delivery_tag))
+    args = w_cat(args, amqp_bits([d.redelivered])?)
+    args = w_cat(args, amqp_shortstr(d.exchange)?)
+    args = w_cat(args, amqp_shortstr(d.routing_key)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 60, args)?
+}
+
+pub fn amqp_decode_basic_deliver(m: AmqpMethod) -> AmqpBasicDeliver fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 60)?
+    let tag = r.amqp_shortstr()?
+    let delivery_tag = r.u64()?
+    let bits = r.amqp_bits(1)?
+    let out = AmqpBasicDeliver {
+        consumer_tag: tag,
+        delivery_tag: delivery_tag,
+        redelivered: bits[0],
+        exchange: r.amqp_shortstr()?,
+        routing_key: r.amqp_shortstr()?,
+    }
+    r.expect_end()?
+    out
+}
+
+@derive(Copy)
+pub struct AmqpBasicAck {
+    pub delivery_tag: u64
+    pub multiple: bool
+}
+
+pub fn amqp_encode_basic_ack(channel: u64, a: AmqpBasicAck) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u64(a.delivery_tag)
+    args = w_cat(args, amqp_bits([a.multiple])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 80, args)?
+}
+
+pub fn amqp_decode_basic_ack(m: AmqpMethod) -> AmqpBasicAck fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 80)?
+    let out = AmqpBasicAck {
+        delivery_tag: r.u64()?,
+        multiple: r.amqp_bits(1)?[0],
+    }
+    r.expect_end()?
+    out
+}
+
+@derive(Copy)
+pub struct AmqpBasicNack {
+    pub delivery_tag: u64
+    pub multiple: bool
+    pub requeue: bool
+}
+
+pub fn amqp_encode_basic_nack(channel: u64, n: AmqpBasicNack) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u64(n.delivery_tag)
+    args = w_cat(args, amqp_bits([n.multiple, n.requeue])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 120, args)?
+}
+
+pub fn amqp_decode_basic_nack(m: AmqpMethod) -> AmqpBasicNack fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 120)?
+    let tag = r.u64()?
+    let bits = r.amqp_bits(2)?
+    r.expect_end()?
+    AmqpBasicNack { delivery_tag: tag, multiple: bits[0], requeue: bits[1] }
+}
+
+@derive(Copy)
+pub struct AmqpBasicReject {
+    pub delivery_tag: u64
+    pub requeue: bool
+}
+
+pub fn amqp_encode_basic_reject(channel: u64, v: AmqpBasicReject) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u64(v.delivery_tag)
+    args = w_cat(args, amqp_bits([v.requeue])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 90, args)?
+}
+
+pub fn amqp_decode_basic_reject(m: AmqpMethod) -> AmqpBasicReject fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 90)?
+    let out = AmqpBasicReject {
+        delivery_tag: r.u64()?,
+        requeue: r.amqp_bits(1)?[0],
+    }
+    r.expect_end()?
+    out
+}
+
+// ---------- content header and body ----------
+
+// Basic content properties. A None member is absent on the wire; the
+// property-flags word records exactly which members are present, in
+// this order from the highest flag bit down.
+pub struct AmqpBasicProperties {
+    pub content_type: Option<str>
+    pub content_encoding: Option<str>
+    pub headers: Option<Vec<AmqpField>>
+    pub delivery_mode: Option<u64>
+    pub priority: Option<u64>
+    pub correlation_id: Option<str>
+    pub reply_to: Option<str>
+    pub expiration: Option<str>
+    pub message_id: Option<str>
+    pub timestamp: Option<u64>
+    pub kind: Option<str>
+    pub user_id: Option<str>
+    pub app_id: Option<str>
+}
+
+pub fn amqp_empty_properties() -> AmqpBasicProperties {
+    AmqpBasicProperties {
+        content_type: .None, content_encoding: .None, headers: .None,
+        delivery_mode: .None, priority: .None, correlation_id: .None,
+        reply_to: .None, expiration: .None, message_id: .None,
+        timestamp: .None, kind: .None, user_id: .None, app_id: .None,
+    }
+}
+
+pub struct AmqpContentHeader {
+    pub channel: u64
+    pub class_id: u64
+    pub body_size: u64
+    pub properties: AmqpBasicProperties
+}
+
+pub fn amqp_encode_content_header(h: AmqpContentHeader) -> Vec<u8> fails { std.Malformed } {
+    w_check(h.channel != 0)?
+    w_check(h.class_id == AMQP_CLASS_BASIC)?
+    let p = h.properties
+    let flags: u64 = 0
+    if p.content_type.is_some() { flags = flags + 32768 }
+    if p.content_encoding.is_some() { flags = flags + 16384 }
+    if p.headers.is_some() { flags = flags + 8192 }
+    if p.delivery_mode.is_some() { flags = flags + 4096 }
+    if p.priority.is_some() { flags = flags + 2048 }
+    if p.correlation_id.is_some() { flags = flags + 1024 }
+    if p.reply_to.is_some() { flags = flags + 512 }
+    if p.expiration.is_some() { flags = flags + 256 }
+    if p.message_id.is_some() { flags = flags + 128 }
+    if p.timestamp.is_some() { flags = flags + 64 }
+    if p.kind.is_some() { flags = flags + 32 }
+    if p.user_id.is_some() { flags = flags + 16 }
+    if p.app_id.is_some() { flags = flags + 8 }
+    let payload = w_u16(h.class_id)?
+    payload = w_cat(payload, w_u16(0)?)
+    payload = w_cat(payload, w_u64(h.body_size))
+    payload = w_cat(payload, w_u16(flags)?)
+    if p.content_type.is_some() { payload = w_cat(payload, amqp_shortstr(p.content_type ?? "")?) }
+    if p.content_encoding.is_some() { payload = w_cat(payload, amqp_shortstr(p.content_encoding ?? "")?) }
+    if p.headers.is_some() { payload = w_cat(payload, amqp_encode_table(p.headers ?? Vec.new<AmqpField>())?) }
+    if p.delivery_mode.is_some() { payload = w_cat(payload, w_u8(p.delivery_mode ?? 0)?) }
+    if p.priority.is_some() { payload = w_cat(payload, w_u8(p.priority ?? 0)?) }
+    if p.correlation_id.is_some() { payload = w_cat(payload, amqp_shortstr(p.correlation_id ?? "")?) }
+    if p.reply_to.is_some() { payload = w_cat(payload, amqp_shortstr(p.reply_to ?? "")?) }
+    if p.expiration.is_some() { payload = w_cat(payload, amqp_shortstr(p.expiration ?? "")?) }
+    if p.message_id.is_some() { payload = w_cat(payload, amqp_shortstr(p.message_id ?? "")?) }
+    if p.timestamp.is_some() { payload = w_cat(payload, w_u64(p.timestamp ?? 0)) }
+    if p.kind.is_some() { payload = w_cat(payload, amqp_shortstr(p.kind ?? "")?) }
+    if p.user_id.is_some() { payload = w_cat(payload, amqp_shortstr(p.user_id ?? "")?) }
+    if p.app_id.is_some() { payload = w_cat(payload, amqp_shortstr(p.app_id ?? "")?) }
+    amqp_encode_frame(AMQP_FRAME_HEADER, h.channel, payload)?
+}
+
+pub fn amqp_decode_content_header(frame: AmqpFrame) -> AmqpContentHeader fails { std.Malformed } {
+    w_check(frame.frame_type == AMQP_FRAME_HEADER)?
+    w_check(frame.channel != 0)?
+    let r = WireReader.new(frame.payload)
+    let class_id = r.u16()?
+    w_check(class_id == AMQP_CLASS_BASIC)?
+    w_check(r.u16()? == 0)?
+    let body_size = r.u64()?
+    let flags = r.u16()?
+    // The low flag bits are reserved and the continuation bit promises
+    // another flags word; this codec accepts a continuation only when
+    // every following word is zero, and rejects reserved bits outright.
+    w_check(flags % 8 == 0 || flags % 8 == 1)?
+    let cont = flags % 2 == 1
+    loop {
+        if !cont { break }
+        let next = r.u16()?
+        w_check(next == 0 || next == 1)?
+        cont = next == 1
+    }
+    let p = amqp_empty_properties()
+    if flags >= 32768 { p.content_type = .Some(r.amqp_shortstr()?) }
+    if flags % 32768 >= 16384 { p.content_encoding = .Some(r.amqp_shortstr()?) }
+    if flags % 16384 >= 8192 { p.headers = .Some(r.amqp_table(0)?) }
+    if flags % 8192 >= 4096 { p.delivery_mode = .Some(r.u8()?) }
+    if flags % 4096 >= 2048 { p.priority = .Some(r.u8()?) }
+    if flags % 2048 >= 1024 { p.correlation_id = .Some(r.amqp_shortstr()?) }
+    if flags % 1024 >= 512 { p.reply_to = .Some(r.amqp_shortstr()?) }
+    if flags % 512 >= 256 { p.expiration = .Some(r.amqp_shortstr()?) }
+    if flags % 256 >= 128 { p.message_id = .Some(r.amqp_shortstr()?) }
+    if flags % 128 >= 64 { p.timestamp = .Some(r.u64()?) }
+    if flags % 64 >= 32 { p.kind = .Some(r.amqp_shortstr()?) }
+    if flags % 32 >= 16 { p.user_id = .Some(r.amqp_shortstr()?) }
+    if flags % 16 >= 8 { p.app_id = .Some(r.amqp_shortstr()?) }
+    r.expect_end()?
+    AmqpContentHeader {
+        channel: frame.channel,
+        class_id: class_id,
+        body_size: body_size,
+        properties: p,
+    }
+}
+
+// A whole published message: basic.publish method frame, one content
+// header frame, then body frames of at most max_body_payload bytes
+// each (the negotiated frame-max minus 8 overhead bytes). An empty
+// body produces no body frames, as the protocol allows.
+pub fn amqp_encode_publish_message(channel: u64, publish: AmqpBasicPublish,
+        properties: AmqpBasicProperties, body: Vec<u8>, max_body_payload: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(max_body_payload >= 1)?
+    let out = amqp_encode_basic_publish(channel, publish)?
+    out = w_cat(out, amqp_encode_content_header(AmqpContentHeader {
+        channel: channel, class_id: AMQP_CLASS_BASIC,
+        body_size: body.len(), properties: properties.clone(),
+    })?)
+    let offset: u64 = 0
+    loop {
+        if offset >= body.len() { break }
+        let take = if body.len() - offset < max_body_payload {
+            body.len() - offset
+        } else {
+            max_body_payload
+        }
+        out = w_cat(out, amqp_encode_frame(AMQP_FRAME_BODY, channel,
+            body.slice(offset, offset + take))?)
+        offset = offset + take
+    }
+    out
+}
