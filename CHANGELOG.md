@@ -5,6 +5,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ### Fixed
 
 - Client test wiring: fake-broker tests now provide `std.sys.Clock.Live` (client calls need `std.sys.Clock` for stall/heartbeat budgets), `Bytes.from_vec` receives `bytes.clone()` per its move convention, and linear clients in the giant-config test are consumed via `close`. `blood check` clean.
