@@ -1,0 +1,568 @@
+namespace bloodstack_queue
+
+// AMQP 0-9-1 topology and reliability codecs: exchange and queue
+// declaration, binding, purge and delete, basic.get polling,
+// publisher-confirm selection (the RabbitMQ confirm class), the tx
+// class, and connection.secure/secure-ok for SASL challenge
+// exchanges (SCRAM over AMQP). Same fail-closed rules as amqp.blood:
+// reserved fields must be zero on decode, names are shortstr-bounded,
+// trailing argument bytes are refused, and every encoder mirrors its
+// decoder so it never emits a frame its own decoder would reject.
+
+pub const AMQP_CLASS_EXCHANGE: u64 = 40
+pub const AMQP_CLASS_QUEUE: u64 = 50
+pub const AMQP_CLASS_TX: u64 = 90
+pub const AMQP_CLASS_CONFIRM: u64 = 85
+
+fn amqp_empty_ok(channel: u64, class_id: u64, method_id: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, class_id, method_id, Vec.new<u8>())?
+}
+
+fn amqp_decode_empty_ok(m: AmqpMethod, class_id: u64, method_id: u64) fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, class_id, method_id)?
+    r.expect_end()?
+}
+
+// ---------- connection.secure (SASL challenge) ----------
+
+pub fn amqp_encode_connection_secure(challenge: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 20, amqp_longbytes(challenge)?)?
+}
+
+pub fn amqp_decode_connection_secure(m: AmqpMethod) -> Vec<u8> fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, 20)?
+    let n = r.u32()?
+    let out = r.bytes(n)?
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_connection_secure_ok(response: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 21, amqp_longbytes(response)?)?
+}
+
+pub fn amqp_decode_connection_secure_ok(m: AmqpMethod) -> Vec<u8> fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, 21)?
+    let n = r.u32()?
+    let out = r.bytes(n)?
+    r.expect_end()?
+    out
+}
+
+// AMQPLAIN response: a field table with LOGIN and PASSWORD longstr
+// entries, as RabbitMQ's AMQPLAIN mechanism expects.
+pub fn amqp_amqplain_response(username: str, password: str) -> Vec<u8> fails { std.Malformed } {
+    w_check(!username.is_empty())?
+    amqp_encode_table([
+        amqp_field_str("LOGIN", username),
+        amqp_field_str("PASSWORD", password),
+    ])?
+}
+
+// ---------- exchange class (40) ----------
+
+pub struct AmqpExchangeDeclare {
+    pub exchange: str
+    pub exchange_type: str
+    pub passive: bool
+    pub durable: bool
+    pub auto_delete: bool
+    pub internal: bool
+    pub no_wait: bool
+    pub arguments: Vec<AmqpField>
+}
+
+pub fn amqp_exchange_declare(exchange: str, exchange_type: str) -> AmqpExchangeDeclare {
+    AmqpExchangeDeclare {
+        exchange: exchange.clone(),
+        exchange_type: exchange_type.clone(),
+        passive: false,
+        durable: true,
+        auto_delete: false,
+        internal: false,
+        no_wait: false,
+        arguments: [],
+    }
+}
+
+pub fn amqp_encode_exchange_declare(channel: u64,
+        d: AmqpExchangeDeclare) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(d.exchange)?)
+    args = w_cat(args, amqp_shortstr(d.exchange_type)?)
+    args = w_cat(args, amqp_bits([d.passive, d.durable, d.auto_delete,
+        d.internal, d.no_wait])?)
+    args = w_cat(args, amqp_encode_table(d.arguments)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_EXCHANGE, 10, args)?
+}
+
+pub fn amqp_decode_exchange_declare(m: AmqpMethod) -> AmqpExchangeDeclare fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_EXCHANGE, 10)?
+    w_check(r.u16()? == 0)?
+    let exchange = r.amqp_shortstr()?
+    let exchange_type = r.amqp_shortstr()?
+    let bits = r.amqp_bits(5)?
+    let out = AmqpExchangeDeclare {
+        exchange: exchange,
+        exchange_type: exchange_type,
+        passive: bits[0],
+        durable: bits[1],
+        auto_delete: bits[2],
+        internal: bits[3],
+        no_wait: bits[4],
+        arguments: r.amqp_table(0)?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_exchange_declare_ok(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    amqp_empty_ok(channel, AMQP_CLASS_EXCHANGE, 11)?
+}
+
+pub fn amqp_decode_exchange_declare_ok(m: AmqpMethod) fails { std.Malformed } {
+    amqp_decode_empty_ok(m, AMQP_CLASS_EXCHANGE, 11)?
+}
+
+pub struct AmqpExchangeDelete {
+    pub exchange: str
+    pub if_unused: bool
+    pub no_wait: bool
+}
+
+pub fn amqp_encode_exchange_delete(channel: u64,
+        d: AmqpExchangeDelete) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(d.exchange)?)
+    args = w_cat(args, amqp_bits([d.if_unused, d.no_wait])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_EXCHANGE, 20, args)?
+}
+
+pub fn amqp_decode_exchange_delete(m: AmqpMethod) -> AmqpExchangeDelete fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_EXCHANGE, 20)?
+    w_check(r.u16()? == 0)?
+    let exchange = r.amqp_shortstr()?
+    let bits = r.amqp_bits(2)?
+    r.expect_end()?
+    AmqpExchangeDelete { exchange: exchange, if_unused: bits[0], no_wait: bits[1] }
+}
+
+pub fn amqp_encode_exchange_delete_ok(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    amqp_empty_ok(channel, AMQP_CLASS_EXCHANGE, 21)?
+}
+
+pub fn amqp_decode_exchange_delete_ok(m: AmqpMethod) fails { std.Malformed } {
+    amqp_decode_empty_ok(m, AMQP_CLASS_EXCHANGE, 21)?
+}
+
+// ---------- queue class (50) ----------
+
+pub struct AmqpQueueDeclare {
+    pub queue: str
+    pub passive: bool
+    pub durable: bool
+    pub exclusive: bool
+    pub auto_delete: bool
+    pub no_wait: bool
+    pub arguments: Vec<AmqpField>
+}
+
+pub fn amqp_queue_declare(queue: str) -> AmqpQueueDeclare {
+    AmqpQueueDeclare {
+        queue: queue.clone(),
+        passive: false,
+        durable: true,
+        exclusive: false,
+        auto_delete: false,
+        no_wait: false,
+        arguments: [],
+    }
+}
+
+pub fn amqp_encode_queue_declare(channel: u64,
+        d: AmqpQueueDeclare) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(d.queue)?)
+    args = w_cat(args, amqp_bits([d.passive, d.durable, d.exclusive,
+        d.auto_delete, d.no_wait])?)
+    args = w_cat(args, amqp_encode_table(d.arguments)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_QUEUE, 10, args)?
+}
+
+pub fn amqp_decode_queue_declare(m: AmqpMethod) -> AmqpQueueDeclare fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_QUEUE, 10)?
+    w_check(r.u16()? == 0)?
+    let queue = r.amqp_shortstr()?
+    let bits = r.amqp_bits(5)?
+    let out = AmqpQueueDeclare {
+        queue: queue,
+        passive: bits[0],
+        durable: bits[1],
+        exclusive: bits[2],
+        auto_delete: bits[3],
+        no_wait: bits[4],
+        arguments: r.amqp_table(0)?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub struct AmqpQueueDeclareOk {
+    pub queue: str
+    pub message_count: u64
+    pub consumer_count: u64
+}
+
+pub fn amqp_encode_queue_declare_ok(channel: u64,
+        ok: AmqpQueueDeclareOk) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = amqp_shortstr(ok.queue)?
+    args = w_cat(args, w_u32(ok.message_count)?)
+    args = w_cat(args, w_u32(ok.consumer_count)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_QUEUE, 11, args)?
+}
+
+pub fn amqp_decode_queue_declare_ok(m: AmqpMethod) -> AmqpQueueDeclareOk fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_QUEUE, 11)?
+    let out = AmqpQueueDeclareOk {
+        queue: r.amqp_shortstr()?,
+        message_count: r.u32()?,
+        consumer_count: r.u32()?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub struct AmqpQueueBind {
+    pub queue: str
+    pub exchange: str
+    pub routing_key: str
+    pub no_wait: bool
+    pub arguments: Vec<AmqpField>
+}
+
+pub fn amqp_encode_queue_bind(channel: u64, b: AmqpQueueBind) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(b.queue)?)
+    args = w_cat(args, amqp_shortstr(b.exchange)?)
+    args = w_cat(args, amqp_shortstr(b.routing_key)?)
+    args = w_cat(args, amqp_bits([b.no_wait])?)
+    args = w_cat(args, amqp_encode_table(b.arguments)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_QUEUE, 20, args)?
+}
+
+pub fn amqp_decode_queue_bind(m: AmqpMethod) -> AmqpQueueBind fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_QUEUE, 20)?
+    w_check(r.u16()? == 0)?
+    let queue = r.amqp_shortstr()?
+    let exchange = r.amqp_shortstr()?
+    let routing_key = r.amqp_shortstr()?
+    let bits = r.amqp_bits(1)?
+    let out = AmqpQueueBind {
+        queue: queue,
+        exchange: exchange,
+        routing_key: routing_key,
+        no_wait: bits[0],
+        arguments: r.amqp_table(0)?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_queue_bind_ok(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    amqp_empty_ok(channel, AMQP_CLASS_QUEUE, 21)?
+}
+
+pub fn amqp_decode_queue_bind_ok(m: AmqpMethod) fails { std.Malformed } {
+    amqp_decode_empty_ok(m, AMQP_CLASS_QUEUE, 21)?
+}
+
+pub fn amqp_encode_queue_unbind(channel: u64, b: AmqpQueueBind) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(b.queue)?)
+    args = w_cat(args, amqp_shortstr(b.exchange)?)
+    args = w_cat(args, amqp_shortstr(b.routing_key)?)
+    args = w_cat(args, amqp_encode_table(b.arguments)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_QUEUE, 50, args)?
+}
+
+pub fn amqp_decode_queue_unbind(m: AmqpMethod) -> AmqpQueueBind fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_QUEUE, 50)?
+    w_check(r.u16()? == 0)?
+    let queue = r.amqp_shortstr()?
+    let exchange = r.amqp_shortstr()?
+    let routing_key = r.amqp_shortstr()?
+    let out = AmqpQueueBind {
+        queue: queue,
+        exchange: exchange,
+        routing_key: routing_key,
+        no_wait: false,
+        arguments: r.amqp_table(0)?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_queue_unbind_ok(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    amqp_empty_ok(channel, AMQP_CLASS_QUEUE, 51)?
+}
+
+pub fn amqp_decode_queue_unbind_ok(m: AmqpMethod) fails { std.Malformed } {
+    amqp_decode_empty_ok(m, AMQP_CLASS_QUEUE, 51)?
+}
+
+pub struct AmqpQueuePurge {
+    pub queue: str
+    pub no_wait: bool
+}
+
+pub fn amqp_encode_queue_purge(channel: u64, p: AmqpQueuePurge) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(p.queue)?)
+    args = w_cat(args, amqp_bits([p.no_wait])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_QUEUE, 30, args)?
+}
+
+pub fn amqp_decode_queue_purge(m: AmqpMethod) -> AmqpQueuePurge fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_QUEUE, 30)?
+    w_check(r.u16()? == 0)?
+    let queue = r.amqp_shortstr()?
+    let bits = r.amqp_bits(1)?
+    r.expect_end()?
+    AmqpQueuePurge { queue: queue, no_wait: bits[0] }
+}
+
+pub fn amqp_encode_queue_purge_ok(channel: u64, message_count: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_QUEUE, 31, w_u32(message_count)?)?
+}
+
+pub fn amqp_decode_queue_purge_ok(m: AmqpMethod) -> u64 fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_QUEUE, 31)?
+    let out = r.u32()?
+    r.expect_end()?
+    out
+}
+
+pub struct AmqpQueueDelete {
+    pub queue: str
+    pub if_unused: bool
+    pub if_empty: bool
+    pub no_wait: bool
+}
+
+pub fn amqp_encode_queue_delete(channel: u64, d: AmqpQueueDelete) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(d.queue)?)
+    args = w_cat(args, amqp_bits([d.if_unused, d.if_empty, d.no_wait])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_QUEUE, 40, args)?
+}
+
+pub fn amqp_decode_queue_delete(m: AmqpMethod) -> AmqpQueueDelete fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_QUEUE, 40)?
+    w_check(r.u16()? == 0)?
+    let queue = r.amqp_shortstr()?
+    let bits = r.amqp_bits(3)?
+    r.expect_end()?
+    AmqpQueueDelete {
+        queue: queue, if_unused: bits[0], if_empty: bits[1], no_wait: bits[2],
+    }
+}
+
+pub fn amqp_encode_queue_delete_ok(channel: u64, message_count: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_QUEUE, 41, w_u32(message_count)?)?
+}
+
+pub fn amqp_decode_queue_delete_ok(m: AmqpMethod) -> u64 fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_QUEUE, 41)?
+    let out = r.u32()?
+    r.expect_end()?
+    out
+}
+
+// ---------- basic.get (60,70) ----------
+
+pub struct AmqpBasicGet {
+    pub queue: str
+    pub no_ack: bool
+}
+
+pub fn amqp_encode_basic_get(channel: u64, g: AmqpBasicGet) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u16(0)?
+    args = w_cat(args, amqp_shortstr(g.queue)?)
+    args = w_cat(args, amqp_bits([g.no_ack])?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 70, args)?
+}
+
+pub fn amqp_decode_basic_get(m: AmqpMethod) -> AmqpBasicGet fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 70)?
+    w_check(r.u16()? == 0)?
+    let queue = r.amqp_shortstr()?
+    let bits = r.amqp_bits(1)?
+    r.expect_end()?
+    AmqpBasicGet { queue: queue, no_ack: bits[0] }
+}
+
+pub struct AmqpBasicGetOk {
+    pub delivery_tag: u64
+    pub redelivered: bool
+    pub exchange: str
+    pub routing_key: str
+    pub message_count: u64
+}
+
+pub fn amqp_encode_basic_get_ok(channel: u64, g: AmqpBasicGetOk) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    let args = w_u64(g.delivery_tag)
+    args = w_cat(args, amqp_bits([g.redelivered])?)
+    args = w_cat(args, amqp_shortstr(g.exchange)?)
+    args = w_cat(args, amqp_shortstr(g.routing_key)?)
+    args = w_cat(args, w_u32(g.message_count)?)
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 71, args)?
+}
+
+pub fn amqp_decode_basic_get_ok(m: AmqpMethod) -> AmqpBasicGetOk fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 71)?
+    let delivery_tag = r.u64()?
+    let bits = r.amqp_bits(1)?
+    let out = AmqpBasicGetOk {
+        delivery_tag: delivery_tag,
+        redelivered: bits[0],
+        exchange: r.amqp_shortstr()?,
+        routing_key: r.amqp_shortstr()?,
+        message_count: r.u32()?,
+    }
+    r.expect_end()?
+    out
+}
+
+pub fn amqp_encode_basic_get_empty(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 72, amqp_shortstr("")?)?
+}
+
+pub fn amqp_decode_basic_get_empty(m: AmqpMethod) fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_BASIC, 72)?
+    let _cluster_id = r.amqp_shortstr()?
+    r.expect_end()?
+}
+
+// ---------- confirm class (85) and tx class (90) ----------
+
+pub fn amqp_encode_confirm_select(channel: u64, no_wait: bool) -> Vec<u8> fails { std.Malformed } {
+    w_check(channel != 0)?
+    amqp_encode_method_frame(channel, AMQP_CLASS_CONFIRM, 10, amqp_bits([no_wait])?)?
+}
+
+pub fn amqp_decode_confirm_select(m: AmqpMethod) -> bool fails { std.Malformed } {
+    w_check(m.channel != 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONFIRM, 10)?
+    let bits = r.amqp_bits(1)?
+    r.expect_end()?
+    bits[0]
+}
+
+pub fn amqp_encode_confirm_select_ok(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    amqp_empty_ok(channel, AMQP_CLASS_CONFIRM, 11)?
+}
+
+pub fn amqp_decode_confirm_select_ok(m: AmqpMethod) fails { std.Malformed } {
+    amqp_decode_empty_ok(m, AMQP_CLASS_CONFIRM, 11)?
+}
+
+pub fn amqp_encode_tx_select(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    amqp_empty_ok(channel, AMQP_CLASS_TX, 10)?
+}
+
+pub fn amqp_decode_tx_select_ok(m: AmqpMethod) fails { std.Malformed } {
+    amqp_decode_empty_ok(m, AMQP_CLASS_TX, 11)?
+}
+
+pub fn amqp_encode_tx_commit(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    amqp_empty_ok(channel, AMQP_CLASS_TX, 20)?
+}
+
+pub fn amqp_decode_tx_commit_ok(m: AmqpMethod) fails { std.Malformed } {
+    amqp_decode_empty_ok(m, AMQP_CLASS_TX, 21)?
+}
+
+pub fn amqp_encode_tx_rollback(channel: u64) -> Vec<u8> fails { std.Malformed } {
+    amqp_empty_ok(channel, AMQP_CLASS_TX, 30)?
+}
+
+pub fn amqp_decode_tx_rollback_ok(m: AmqpMethod) fails { std.Malformed } {
+    amqp_decode_empty_ok(m, AMQP_CLASS_TX, 31)?
+}
+
+// Byte-response start-ok for mechanisms whose response is not text
+// (AMQPLAIN's field table, SCRAM messages are text but travel the
+// same path). The str form in amqp.blood remains for PLAIN.
+pub fn amqp_encode_connection_start_ok_bytes(mechanism: str,
+        response: Vec<u8>, locale: str,
+        client_properties: Vec<AmqpField>) -> Vec<u8> fails { std.Malformed } {
+    amqp_check_sasl_mechanism(mechanism)?
+    if mechanism == "PLAIN" {
+        let nuls: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= response.len() { break }
+            if response[i] == 0 { nuls = nuls + 1 }
+            i = i + 1
+        }
+        w_check(nuls == 2 && response.len() >= 3 && response[0] == 0
+            && response[1] != 0)?
+    }
+    let args = amqp_encode_table(client_properties)?
+    args = w_cat(args, amqp_shortstr(mechanism)?)
+    args = w_cat(args, amqp_longbytes(response)?)
+    args = w_cat(args, amqp_shortstr(locale)?)
+    amqp_encode_method_frame(0, AMQP_CLASS_CONNECTION, 11, args)?
+}
+
+pub struct AmqpStartOkBytes {
+    pub mechanism: str
+    pub response: Vec<u8>
+    pub locale: str
+}
+
+pub fn amqp_decode_connection_start_ok_bytes(
+        m: AmqpMethod) -> AmqpStartOkBytes fails { std.Malformed } {
+    w_check(m.channel == 0)?
+    let r = amqp_args_reader(m, AMQP_CLASS_CONNECTION, 11)?
+    let _properties = r.amqp_table(0)?
+    let mechanism = r.amqp_shortstr()?
+    amqp_check_sasl_mechanism(mechanism)?
+    let response_len = r.u32()?
+    let response = r.bytes(response_len)?
+    let locale = r.amqp_shortstr()?
+    r.expect_end()?
+    AmqpStartOkBytes {
+        mechanism: mechanism, response: response, locale: locale,
+    }
+}

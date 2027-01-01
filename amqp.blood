@@ -512,30 +512,53 @@ pub fn amqp_plain_response(user: str, password: str) -> str {
     "\u{0}${user}\u{0}${password}"
 }
 
-pub fn amqp_encode_connection_start_ok(s: AmqpConnectionStartOk) -> Vec<u8> fails { std.Malformed } {
-    if s.mechanism == "PLAIN" {
-        // SASL PLAIN response is exactly "\0<user>\0<password>": a
+// SASL mechanism names are 1-20 chars of A-Z, 0-9, '-' and '_'
+// (RFC 4422). Anything else -- empty, lowercase, spaces, NULs -- is
+// not a mechanism a peer can have offered, and accepting it lets a
+// crafted name smuggle separators into logs and token-list parsers.
+fn amqp_check_sasl_mechanism(mechanism: str) fails { std.Malformed } {
+    w_check(mechanism.len() >= 1 && mechanism.len() <= 20)?
+    let i: u64 = 0
+    loop {
+        if i >= mechanism.len() { break }
+        let b = mechanism.byte(i)
+        w_check((b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95)?
+        i = i + 1
+    }
+}
+
+// One validator for both directions, so decode cannot accept a
+// start-ok the encoder would refuse to produce (the tune/reserved
+// decoders already mirror their encoders this way).
+fn amqp_check_start_ok(mechanism: str, response: str) fails { std.Malformed } {
+    amqp_check_sasl_mechanism(mechanism)?
+    if mechanism == "PLAIN" {
+        // SASL PLAIN response is exactly NUL<user>NUL<password>: a
         // NUL inside the user or password (amqp_plain_response with
         // a crafted credential) would shift the field boundary and
         // authenticate as a different identity. Refuse any shape
         // with other than the two separator NULs, or an empty user.
+        // An empty password stays legal; a non-empty authzid does
+        // not (first separator must be byte 0).
         let nuls: u64 = 0
         let first_nul: u64 = 0
         let i: u64 = 0
         loop {
-            if i >= s.response.len() { break }
-            if s.response.byte(i) == 0 {
+            if i >= response.len() { break }
+            if response.byte(i) == 0 {
                 if nuls == 0 { first_nul = i }
                 nuls = nuls + 1
             }
             i = i + 1
         }
-        w_check(nuls == 2 && first_nul == 0 && s.response.len() >= 3
-            && s.response.byte(1) != 0)?
-        // Second separator must not be the last byte's predecessor
-        // of an empty user: user is response[1..second_nul], checked
-        // non-empty by byte(1) != 0 above.
+        w_check(nuls == 2 && first_nul == 0 && response.len() >= 3
+            && response.byte(1) != 0)?
     }
+}
+
+pub fn amqp_encode_connection_start_ok(s: AmqpConnectionStartOk) -> Vec<u8> fails { std.Malformed } {
+    amqp_check_start_ok(s.mechanism, s.response)?
     let args = amqp_encode_table(s.client_properties)?
     args = w_cat(args, amqp_shortstr(s.mechanism)?)
     args = w_cat(args, amqp_longstr(s.response)?)
@@ -553,6 +576,7 @@ pub fn amqp_decode_connection_start_ok(m: AmqpMethod) -> AmqpConnectionStartOk f
         locale: r.amqp_shortstr()?,
     }
     r.expect_end()?
+    amqp_check_start_ok(out.mechanism, out.response)?
     out
 }
 
@@ -978,6 +1002,10 @@ pub struct AmqpBasicAck {
 
 pub fn amqp_encode_basic_ack(channel: u64, a: AmqpBasicAck) -> Vec<u8> fails { std.Malformed } {
     w_check(channel != 0)?
+    // Delivery tag 0 means "all outstanding" and is only legal
+    // with multiple=true; a single ack of tag 0 is a channel error
+    // at the broker, so refuse it here instead of sending it.
+    w_check(a.delivery_tag != 0 || a.multiple)?
     let args = w_u64(a.delivery_tag)
     args = w_cat(args, amqp_bits([a.multiple])?)
     amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 80, args)?
@@ -991,6 +1019,7 @@ pub fn amqp_decode_basic_ack(m: AmqpMethod) -> AmqpBasicAck fails { std.Malforme
         multiple: r.amqp_bits(1)?[0],
     }
     r.expect_end()?
+    w_check(out.delivery_tag != 0 || out.multiple)?
     out
 }
 
@@ -1003,6 +1032,7 @@ pub struct AmqpBasicNack {
 
 pub fn amqp_encode_basic_nack(channel: u64, n: AmqpBasicNack) -> Vec<u8> fails { std.Malformed } {
     w_check(channel != 0)?
+    w_check(n.delivery_tag != 0 || n.multiple)?
     let args = w_u64(n.delivery_tag)
     args = w_cat(args, amqp_bits([n.multiple, n.requeue])?)
     amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 120, args)?
@@ -1014,6 +1044,7 @@ pub fn amqp_decode_basic_nack(m: AmqpMethod) -> AmqpBasicNack fails { std.Malfor
     let tag = r.u64()?
     let bits = r.amqp_bits(2)?
     r.expect_end()?
+    w_check(tag != 0 || bits[0])?
     AmqpBasicNack { delivery_tag: tag, multiple: bits[0], requeue: bits[1] }
 }
 
@@ -1025,6 +1056,8 @@ pub struct AmqpBasicReject {
 
 pub fn amqp_encode_basic_reject(channel: u64, v: AmqpBasicReject) -> Vec<u8> fails { std.Malformed } {
     w_check(channel != 0)?
+    // Reject has no multiple form: tag 0 names no delivery.
+    w_check(v.delivery_tag != 0)?
     let args = w_u64(v.delivery_tag)
     args = w_cat(args, amqp_bits([v.requeue])?)
     amqp_encode_method_frame(channel, AMQP_CLASS_BASIC, 90, args)?
@@ -1038,6 +1071,7 @@ pub fn amqp_decode_basic_reject(m: AmqpMethod) -> AmqpBasicReject fails { std.Ma
         requeue: r.amqp_bits(1)?[0],
     }
     r.expect_end()?
+    w_check(out.delivery_tag != 0)?
     out
 }
 

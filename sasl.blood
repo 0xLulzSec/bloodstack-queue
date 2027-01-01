@@ -1,0 +1,401 @@
+namespace bloodstack_queue
+
+// SASL mechanisms shared by the AMQP and Kafka clients: PLAIN
+// (RFC 4616) and SCRAM-SHA-256 / SCRAM-SHA-512 (RFC 5802, RFC 7677)
+// client exchanges, plus the server-side SCRAM check the fake-broker
+// tests use to prove the client proof is real.
+//
+// Fail-closed rules: usernames and passwords with control characters
+// are refused before anything is sent; a SCRAM server-first message
+// must echo the exact client nonce as a prefix of the server nonce,
+// carry a bounded iteration count and a salt that decodes; the
+// server-final verifier is checked in constant time and an `e=`
+// error is a failure, never a success. Channel binding is the
+// "n,," (no binding) form only: a server demanding binding (the
+// `p=` gs2 flag or a PLUS mechanism name) is refused by name rather
+// than answered with a proof over the wrong channel-binding data.
+
+pub const SASL_PLAIN: str = "PLAIN"
+pub const SASL_SCRAM_SHA256: str = "SCRAM-SHA-256"
+pub const SASL_SCRAM_SHA512: str = "SCRAM-SHA-512"
+
+// Iteration bounds for SCRAM: below 4096 is weaker than RFC 7677
+// allows for SHA-256; the cap stops a hostile broker turning the
+// client into a PBKDF2 oracle that burns unbounded CPU.
+const SASL_SCRAM_MIN_ITERATIONS: u64 = 4096
+const SASL_SCRAM_MAX_ITERATIONS: u64 = 1000000
+
+fn sasl_b64_encode(data: Vec<u8>) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        let a = data[i].to_u64()
+        let has_b = i + 1 < data.len()
+        let has_c = i + 2 < data.len()
+        let b = if has_b { data[i + 1].to_u64() } else { 0 }
+        let c = if has_c { data[i + 2].to_u64() } else { 0 }
+        out.push(alphabet[a / 4..a / 4 + 1])
+        out.push(alphabet[(a % 4) * 16 + b / 16..(a % 4) * 16 + b / 16 + 1])
+        if has_b { out.push(alphabet[(b % 16) * 4 + c / 64..(b % 16) * 4 + c / 64 + 1]) } else { out.push("=") }
+        if has_c { out.push(alphabet[c % 64..c % 64 + 1]) } else { out.push("=") }
+        i = i + 3
+    }
+    out
+}
+
+fn sasl_b64_value(b: u8) -> i64 {
+    if b >= 65 && b <= 90 { return (b - 65).to_i64() }
+    if b >= 97 && b <= 122 { return (b - 97 + 26).to_i64() }
+    if b >= 48 && b <= 57 { return (b - 48 + 52).to_i64() }
+    if b == 43 { return 62 }
+    if b == 47 { return 63 }
+    0 - 1
+}
+
+// Strict base64: canonical padding, no whitespace, no stray bits in
+// the final quantum. Anything else is Malformed, not a best effort.
+fn sasl_b64_decode(text: str) -> Vec<u8> fails { std.Malformed } {
+    w_check(text.len() % 4 == 0)?
+    w_check(text.len() <= 1048576)?
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let last = i + 4 == text.len()
+        let v0 = sasl_b64_value(text.byte(i))
+        let v1 = sasl_b64_value(text.byte(i + 1))
+        w_check(v0 >= 0 && v1 >= 0)?
+        let c2 = text.byte(i + 2)
+        let c3 = text.byte(i + 3)
+        if c2 == 61 {
+            w_check(last && c3 == 61)?
+            w_check(v1 % 16 == 0)?
+            out.push((v0 * 4 + v1 / 16).to_u8())
+        } else if c3 == 61 {
+            w_check(last)?
+            let v2 = sasl_b64_value(c2)
+            w_check(v2 >= 0 && v2 % 4 == 0)?
+            out.push((v0 * 4 + v1 / 16).to_u8())
+            out.push(((v1 % 16) * 16 + v2 / 4).to_u8())
+        } else {
+            let v2 = sasl_b64_value(c2)
+            let v3 = sasl_b64_value(c3)
+            w_check(v2 >= 0 && v3 >= 0)?
+            out.push((v0 * 4 + v1 / 16).to_u8())
+            out.push(((v1 % 16) * 16 + v2 / 4).to_u8())
+            out.push(((v2 % 4) * 64 + v3).to_u8())
+        }
+        i = i + 4
+    }
+    out
+}
+
+fn sasl_credential_ok(text: str) -> bool {
+    if text.is_empty() || text.len() > 65535 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b < 32 || b == 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// PLAIN response bytes: authzid "" NUL authcid NUL passwd.
+pub fn sasl_plain_response(username: str, password: str) -> Vec<u8> fails { std.Malformed } {
+    w_check(sasl_credential_ok(username))?
+    w_check(password.len() <= 65535)?
+    let i: u64 = 0
+    loop {
+        if i >= password.len() { break }
+        let b = password.byte(i)
+        w_check(b >= 32 && b != 127)?
+        i = i + 1
+    }
+    let out = Vec.new<u8>()
+    out.push(0)
+    for b in std.bytes.of_str(username) { out.push(b) }
+    out.push(0)
+    for b in std.bytes.of_str(password) { out.push(b) }
+    out
+}
+
+fn sasl_hash_len(mechanism: str) -> u64 {
+    if mechanism == SASL_SCRAM_SHA256 { 32 }
+    else if mechanism == SASL_SCRAM_SHA512 { 64 }
+    else { 0 }
+}
+
+fn sasl_hash(mechanism: str, data: Vec<u8>) -> Vec<u8> {
+    if mechanism == SASL_SCRAM_SHA256 {
+        let d = std.crypto.sha256(data)
+        let out = Vec.new<u8>()
+        for b in d { out.push(b) }
+        out
+    } else {
+        let d = std.crypto.sha512(data)
+        let out = Vec.new<u8>()
+        for b in d { out.push(b) }
+        out
+    }
+}
+
+fn sasl_hmac(mechanism: str, key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    if mechanism == SASL_SCRAM_SHA256 {
+        let d = std.crypto.hmac_sha256(key, data)
+        let out = Vec.new<u8>()
+        for b in d { out.push(b) }
+        out
+    } else {
+        let d = std.crypto.hmac_sha512(key, data)
+        let out = Vec.new<u8>()
+        for b in d { out.push(b) }
+        out
+    }
+}
+
+fn sasl_pbkdf2(mechanism: str, password: Vec<u8>, salt: Vec<u8>,
+        iterations: u64) -> Vec<u8> fails { std.Malformed } {
+    w_check(iterations >= 1 && iterations <= SASL_SCRAM_MAX_ITERATIONS)?
+    let out_len = sasl_hash_len(mechanism)
+    w_check(out_len > 0)?
+    let derived = if mechanism == SASL_SCRAM_SHA256 {
+        match try std.crypto.pbkdf2_hmac_sha256(password, salt, iterations.to_u32(), out_len) {
+            .Ok(v) => v,
+            .Err(_) => { fail std.Malformed { at: 0 } },
+        }
+    } else {
+        match try std.crypto.pbkdf2_hmac_sha512(password, salt, iterations.to_u32(), out_len) {
+            .Ok(v) => v,
+            .Err(_) => { fail std.Malformed { at: 0 } },
+        }
+    }
+    derived
+}
+
+fn sasl_xor(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        out.push(a[i] ^ b[i])
+        i = i + 1
+    }
+    out
+}
+
+// SCRAM username escaping: "=" -> "=3D", "," -> "=2C" (RFC 5802
+// section 5.1). Control characters were already refused.
+fn sasl_scram_username(username: str) -> str {
+    // Split/join, not byte slicing: a multibyte UTF-8 username must
+    // pass through whole (ERR-20261231-003). "=" first, then ",",
+    // so neither escape is re-escaped by the other pass.
+    let eq_escaped = std.text.join(username.split("="), "=3D")
+    std.text.join(eq_escaped.split(","), "=2C")
+}
+
+pub struct SaslScramClient {
+    pub mechanism: str
+    username: str
+    password: str
+    client_nonce: str
+    client_first_bare: str
+    auth_message: str = ""
+    server_signature: Vec<u8> = []
+}
+
+// Start a SCRAM exchange. The caller supplies the client nonce
+// (base64 of at least 18 random bytes in the clients; a fixed nonce
+// is how the RFC 7677 test vector is reproduced). Returns the state
+// and the client-first message bytes to send.
+pub fn sasl_scram_client_first(mechanism: str, username: str, password: str,
+        client_nonce: str) -> Result<SaslScramClient, str> {
+    if sasl_hash_len(mechanism) == 0 {
+        return .Err("unsupported sasl mechanism ${mechanism}")
+    }
+    if !sasl_credential_ok(username) || password.is_empty() || password.len() > 65535 {
+        return .Err("sasl credentials are empty, oversized, or contain controls")
+    }
+    let nonce_bytes = match try sasl_b64_decode(client_nonce) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("sasl client nonce is not base64"),
+    }
+    if nonce_bytes.len() < 12 {
+        return .Err("sasl client nonce is too short")
+    }
+    let bare = "n=${sasl_scram_username(username)},r=${client_nonce}"
+    .Ok(SaslScramClient {
+        mechanism: mechanism.clone(),
+        username: username.clone(),
+        password: password.clone(),
+        client_nonce: client_nonce.clone(),
+        client_first_bare: bare,
+    })
+}
+
+pub fn SaslScramClient.first_message(c: SaslScramClient) -> Vec<u8> {
+    std.bytes.of_str("n,,${c.client_first_bare}")
+}
+
+fn sasl_attr(message: str, name: str) -> Option<str> {
+    for part in message.split(",") {
+        if part.len() >= 2 && part[0..2] == "${name}=" {
+            return .Some("${part[2..part.len()]}")
+        }
+    }
+    .None
+}
+
+fn sasl_parse_iterations(text: str) -> u64 fails { std.Malformed } {
+    w_check(!text.is_empty() && text.len() <= 7)?
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        w_check(b >= 48 && b <= 57)?
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    w_check(value >= SASL_SCRAM_MIN_ITERATIONS
+        && value <= SASL_SCRAM_MAX_ITERATIONS)?
+    value
+}
+
+// Answer the server-first message with client-final (channel
+// binding "biws" = base64("n,,"), proof). Records the expected
+// server signature for verify_server_final.
+pub fn SaslScramClient.answer_server_first(mut c: SaslScramClient,
+        server_first: Vec<u8>) -> Result<Vec<u8>, str> {
+    let text = match try std.text.from_utf8_slice(server_first.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram server-first is not utf-8"),
+    }
+    if text.len() > 8192 {
+        return .Err("scram server-first is oversized")
+    }
+    if sasl_attr(text, "m").is_some() {
+        return .Err("scram server-first carries a mandatory extension")
+    }
+    let server_nonce = sasl_attr(text, "r") ?? ""
+    if !server_nonce.starts_with(c.client_nonce)
+        || server_nonce.len() <= c.client_nonce.len() {
+        return .Err("scram server nonce does not extend the client nonce")
+    }
+    let salt_text = sasl_attr(text, "s") ?? ""
+    let salt = match try sasl_b64_decode(salt_text) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram salt is not base64"),
+    }
+    if salt.len() < 8 || salt.len() > 1024 {
+        return .Err("scram salt length is out of range")
+    }
+    let iterations = match try sasl_parse_iterations(sasl_attr(text, "i") ?? "") {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram iteration count is missing or out of range"),
+    }
+    let salted = match try sasl_pbkdf2(c.mechanism,
+            std.bytes.of_str(c.password), salt, iterations) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram key derivation failed"),
+    }
+    let client_key = sasl_hmac(c.mechanism, salted, std.bytes.of_str("Client Key"))
+    let stored_key = sasl_hash(c.mechanism, client_key)
+    let without_proof = "c=biws,r=${server_nonce}"
+    c.auth_message = "${c.client_first_bare},${text},${without_proof}"
+    let client_signature = sasl_hmac(c.mechanism, stored_key,
+        std.bytes.of_str(c.auth_message))
+    let proof = sasl_xor(client_key, client_signature)
+    let server_key = sasl_hmac(c.mechanism, salted, std.bytes.of_str("Server Key"))
+    c.server_signature = sasl_hmac(c.mechanism, server_key,
+        std.bytes.of_str(c.auth_message))
+    .Ok(std.bytes.of_str("${without_proof},p=${sasl_b64_encode(proof)}"))
+}
+
+// Check the server-final message: exactly the expected verifier,
+// constant-time; an error attribute or anything else fails.
+pub fn SaslScramClient.verify_server_final(c: SaslScramClient,
+        server_final: Vec<u8>) -> Result<bool, str> {
+    let text = match try std.text.from_utf8_slice(server_final.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram server-final is not utf-8"),
+    }
+    let error = sasl_attr(text, "e")
+    if error.is_some() {
+        return .Err("scram authentication failed at broker: ${error ?? ""}")
+    }
+    let verifier_text = sasl_attr(text, "v") ?? ""
+    let verifier = match try sasl_b64_decode(verifier_text) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram server verifier is not base64"),
+    }
+    if c.server_signature.is_empty()
+        || !std.crypto.ct_eq(verifier, c.server_signature) {
+        return .Err("scram server signature mismatch; broker is not who it claims")
+    }
+    .Ok(true)
+}
+
+// Server-side SCRAM check for the fake brokers: given the stored
+// password, the client-first and client-final messages and the
+// server-first the broker sent, recompute and compare the proof in
+// constant time, returning the server-final message on success.
+pub fn sasl_scram_server_verify(mechanism: str, password: str,
+        client_first: Vec<u8>, server_first: str,
+        client_final: Vec<u8>) -> Result<Vec<u8>, str> {
+    let first = match try std.text.from_utf8_slice(client_first.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram client-first is not utf-8"),
+    }
+    if !first.starts_with("n,,") {
+        return .Err("scram client-first gs2 header is not n,,")
+    }
+    let bare = "${first[3..first.len()]}"
+    let final_text = match try std.text.from_utf8_slice(client_final.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram client-final is not utf-8"),
+    }
+    let proof_text = sasl_attr(final_text, "p") ?? ""
+    let proof = match try sasl_b64_decode(proof_text) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram proof is not base64"),
+    }
+    // client-final-without-proof is everything before ",p=".
+    let marker = ",p=${proof_text}"
+    if !final_text.ends_with(marker) {
+        return .Err("scram client-final does not end with its proof")
+    }
+    let without_proof = "${final_text[0..final_text.len() - marker.len()]}"
+    if (sasl_attr(without_proof, "c") ?? "") != "biws" {
+        return .Err("scram channel binding is not biws")
+    }
+    let salt = match try sasl_b64_decode(sasl_attr(server_first, "s") ?? "") {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram salt is not base64"),
+    }
+    let iterations = match try sasl_parse_iterations(sasl_attr(server_first, "i") ?? "") {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram iteration count is out of range"),
+    }
+    let salted = match try sasl_pbkdf2(mechanism,
+            std.bytes.of_str(password), salt, iterations) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scram key derivation failed"),
+    }
+    let client_key = sasl_hmac(mechanism, salted, std.bytes.of_str("Client Key"))
+    let stored_key = sasl_hash(mechanism, client_key)
+    let auth_message = "${bare},${server_first},${without_proof}"
+    let client_signature = sasl_hmac(mechanism, stored_key,
+        std.bytes.of_str(auth_message))
+    let recovered = sasl_xor(proof, client_signature)
+    if proof.len() != stored_key.len()
+        || !std.crypto.ct_eq(sasl_hash(mechanism, recovered), stored_key) {
+        return .Err("scram proof mismatch")
+    }
+    let server_key = sasl_hmac(mechanism, salted, std.bytes.of_str("Server Key"))
+    let signature = sasl_hmac(mechanism, server_key, std.bytes.of_str(auth_message))
+    .Ok(std.bytes.of_str("v=${sasl_b64_encode(signature)}"))
+}

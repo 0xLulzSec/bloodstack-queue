@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_queue; not part of the library.
 Package {
     name: "bloodstack_queue_example"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "bloodstack_queue.main"
     caps: [.Fs, .Stdio]
     deps: [

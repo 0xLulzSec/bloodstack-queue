@@ -1,0 +1,1462 @@
+namespace bloodstack_queue
+
+// Supported-client tests: SASL SCRAM against the RFC 7677 vector,
+// Kafka produce/fetch codecs and a SCRAM-authenticated fake broker
+// that stores and returns a real record batch, AMQP topology /
+// confirm / get against a scripted broker, AMQP SCRAM over
+// connection.secure, and TLS 1.3 handshakes (in-process server,
+// X.509 chain/hostname/pin checks, mTLS EXTERNAL, wrong-anchor
+// refusal). Certificate fixtures are throwaway test keys generated
+// for this suite; they authenticate nothing outside it.
+
+fn test_ca_cert() -> Vec<u8> {
+    let hex = ""
+    hex.push("3082032b30820213a00302010202146395f45506ce2f6f4197346c777b10dcac2b2092300d06092a864886f70d01010b")
+    hex.push("0500301d311b301906035504030c12426c6f6f64737461636b2054657374204341301e170d3237303130313038313330")
+    hex.push("305a170d3336313232393038313330305a301d311b301906035504030c12426c6f6f64737461636b2054657374204341")
+    hex.push("30820122300d06092a864886f70d01010105000382010f003082010a0282010100af9066ee950cbb947387894d9b18da")
+    hex.push("a72ea11126445a961f7c555d1331fbca59cc3dd7533d8a129a932bc720bd68efb25c07cc0ab738834fa10b3522731615")
+    hex.push("ebe7853251af580c71a281d5535e6ec249676be67f1d96fb9de9a83ebbd76a86f89900458a36fd1f0c55e97f8f306006")
+    hex.push("e15a09a4489e4112c4a0d84a36a9bc6571a062780a39b695a61f849146ce351740ac810abe7f2a170b3db87cd8c877bc")
+    hex.push("b54dfb06c704e8f727176b56ba01070d5d82feb2117685e7abe532fff9cc55877824805f51ab7d6da074e4b4e063dfbd")
+    hex.push("c429a05ba80076f0445250a8e5930170d2be5a226111a62b482c475799140036692ee329a4ba0f3f9fa8d2bddf33ee84")
+    hex.push("4d0203010001a3633061301d0603551d0e04160414aac5d7cf3cec6c95d4fda4e13631763be0594821301f0603551d23")
+    hex.push("041830168014aac5d7cf3cec6c95d4fda4e13631763be0594821300f0603551d130101ff040530030101ff300e060355")
+    hex.push("1d0f0101ff040403020106300d06092a864886f70d01010b0500038201010061babc0f7ad04faa12530c57f33a8520fd")
+    hex.push("d8a942e039b5c146aeb78a94b58065c6dd13b0aef81bddeeea4a32dd0195d05adcf29e851df7eedc3a1027ef26027b10")
+    hex.push("245e5ec8f7bfb9d3dd4257377d687e711a42374a0fb6a06b802d1b25586e013f7487872fb77ca9f1e91352e415ff1a7d")
+    hex.push("fe55b5b5521608669ebc583493c5b9e85d0ec2ebe698ed553043e7462657d0bbd2c2c868bea99e0da8a9777f5de630ef")
+    hex.push("b042d5d885e52afddad1d8aabc9e4836b7717829977b123fe2935add05fc4b7c509695dec8519ce45c490241755d8173")
+    hex.push("755c0216220b99adfbb93b714c9a99f9744f754228dcc5d6f4ac2e94710397c3b4af5a86a8bead63227c0f4f5049a5")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+fn test_leaf_rsa_cert() -> Vec<u8> {
+    let hex = ""
+    hex.push("3082033d30820225a00302010202145bba47fd49263ff7ff83ffb9aa4332e0c9b04e38300d06092a864886f70d01010b")
+    hex.push("0500301d311b301906035504030c12426c6f6f64737461636b2054657374204341301e170d3237303130313038313330")
+    hex.push("305a170d3336313232393038313330305a30143112301006035504030c096c6f63616c686f737430820122300d06092a")
+    hex.push("864886f70d01010105000382010f003082010a0282010100cbe0f3725ccc447dfb4fad58612701206a4b980bd70422f1")
+    hex.push("986d8c1219412fb80341f2d32113806d01ea972b47f404378cad4dd9e68560436cd0c5a389fec4e8166b627c7f16ff80")
+    hex.push("be6d5c120ada03367328c998a4f80a03d3cdaf50a0539826f922ad5a957b4487126770822ccb49cad610250a8c194817")
+    hex.push("bb2abc60c09eed22cdaf837950142339bd5cc7116775e43600b55014859fe771c884a4f6eeecc0686804d10a042475d9")
+    hex.push("3b39de3261374575297f7e73131f51fb632ebd8949aaa4f238a291e7c1b1401036c822e80a68ae97fd84af758080c6e5")
+    hex.push("c807d01ecb23f2749fc31ae7c7c1732f86a7933f03a7a556132e8146adea91119a7a88bea574ea8b0203010001a37e30")
+    hex.push("7c301a0603551d110413301182096c6f63616c686f737487047f00000130130603551d25040c300a06082b0601050507")
+    hex.push("030130090603551d1304023000301d0603551d0e0416041470909a7915454ac1cf2540842122ddca79e19384301f0603")
+    hex.push("551d23041830168014aac5d7cf3cec6c95d4fda4e13631763be0594821300d06092a864886f70d01010b050003820101")
+    hex.push("003a216872c0c0d555e3161234984bca9c66b27951265b930a0d5692471a9a029d691b908669a9aa07b67d8bfadc49be")
+    hex.push("b793aa52d794e71773ac8b8507b9b03d62c64b1eec94d19d025894caaaa1377be1b121e4d602d423185752d66405df9b")
+    hex.push("33b9e1a095c573a0ecd8c53bc9f6e23ceb98e3f90526f36d1b8435709646c0ac7a49a30f3b72290ad28e5242c5bf4dcd")
+    hex.push("57a0f4f196db12d7be120f30708b7e209625556ed4c97c48f466fb7fcab3939ca5fc0fa2e127c50c8072fe3ac3039802")
+    hex.push("8edb2175ceecb3bab4f5d63a915d5065d721f9004ecf60dd536e485f81c29b11068f6d24a94db47f6177a7d7f6774a6f")
+    hex.push("7019b4497ecc56f65d0869712a44851bbe")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+fn test_leaf_ec_cert() -> Vec<u8> {
+    let hex = ""
+    hex.push("308202723082015aa00302010202145bba47fd49263ff7ff83ffb9aa4332e0c9b04e39300d06092a864886f70d01010b")
+    hex.push("0500301d311b301906035504030c12426c6f6f64737461636b2054657374204341301e170d3237303130313038313330")
+    hex.push("305a170d3336313232393038313330305a30143112301006035504030c096c6f63616c686f73743059301306072a8648")
+    hex.push("ce3d020106082a8648ce3d0301070342000483c8f753b7bdd51f5722c2cf09173df523c4951d2ad49bf7061bbd8b34b0")
+    hex.push("db74bda1de040bf79d3b4d0946816c9cf965f74856b043833511970463a54b7d920ca37e307c301a0603551d11041330")
+    hex.push("1182096c6f63616c686f737487047f00000130130603551d25040c300a06082b0601050507030130090603551d130402")
+    hex.push("3000301d0603551d0e04160414130feeb630aeb43842c1ad6fbde1e374d13c89c9301f0603551d23041830168014aac5")
+    hex.push("d7cf3cec6c95d4fda4e13631763be0594821300d06092a864886f70d01010b050003820101007a9b45a267f748ab9e7f")
+    hex.push("8504b8993c70fe489bce733eff492062ab7e55085928ef4d0d050e06818f2b98acbe0c87921ee8c9df10a88bdd07c371")
+    hex.push("4249f240f03f07098392b13e8e7d9c05697170dd939e095833c56c50f81c76624780de414bebf36dcb68deecce1b8af7")
+    hex.push("8969c4cf621e02dc1ceff5f95e9d897e8365b91dd80ca47a1042674b9f30979c10510e78411848b061a46ff4edbb8c9c")
+    hex.push("d698694e3bc4a3986c9bf5f7b3ccb009ec850728072c6fb878682e0b0837049b1e12be83f9ed243951f51d4e481e60fd")
+    hex.push("688aaec16d558b7ea68caab5689a0453fbf89087919441abc1adbf9c312ac179ca2927005319a15069643e0f474f04f0")
+    hex.push("a3bb65707d6f")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+fn test_leaf_short_cert() -> Vec<u8> {
+    let hex = ""
+    hex.push("3082033d30820225a00302010202145bba47fd49263ff7ff83ffb9aa4332e0c9b04e3a300d06092a864886f70d01010b")
+    hex.push("0500301d311b301906035504030c12426c6f6f64737461636b2054657374204341301e170d3237303130313038313330")
+    hex.push("315a170d3237303130323038313330315a30143112301006035504030c096c6f63616c686f737430820122300d06092a")
+    hex.push("864886f70d01010105000382010f003082010a0282010100d61c35193b46ac1c8c5f8afe2219ede2c2a3345621d3d946")
+    hex.push("6d5c7647d8e61b84f393d113a7838767b7edce472b60f27bece6e060120d7ce28316290cd52631956aefe2b4fa01e205")
+    hex.push("e687727acdcc4d7c0b0c3284c6d94e774471b38b2698126ba5627ebe2277b74929fcfface4443b47dfae5c808cc42d67")
+    hex.push("ed08dde3c7b59c5bb31700886c959c02f7fcbd176d5490781aeb557aa1907315f0af0b7db60894bd6b8a21955b185656")
+    hex.push("8d34881ee6fc0d6e30edb2b975fff5be05751db2ea59f7e3a3d6ddaf8ac9c0ad87ac90443c43e0c226b823163bb35bfd")
+    hex.push("87a4661adc2a0bd592b70515d1ef9115b9a77a86d61ed6a5b71d863a28a94e1f8fdd6fefc511059b0203010001a37e30")
+    hex.push("7c301a0603551d110413301182096c6f63616c686f737487047f00000130130603551d25040c300a06082b0601050507")
+    hex.push("030130090603551d1304023000301d0603551d0e0416041428704c1425008da8ba089238f69cb6fd71df38c3301f0603")
+    hex.push("551d23041830168014aac5d7cf3cec6c95d4fda4e13631763be0594821300d06092a864886f70d01010b050003820101")
+    hex.push("000839021c66a7c9a3b7a3636f9d5d80913a45d036383ece3742510900e3e0af2af8907315ad47ccb9a170d10787bed6")
+    hex.push("1cdc0d921811cba6e759dbaf431a3dc8fe1924d7694c9c3bb86b0a1589dc18bd0654bd9d9cf03d0601138e4bbf064785")
+    hex.push("f11909d58572cc7cd13e0ffd6e3fda5b710d2a9b2cca43f0a9f482be683f60ccd775c2763606b7a2578be3ab8b92c0a8")
+    hex.push("3772a31849b9e1970ae8afdfb7f2c248319b1ededb4d54d96154e5a48b3adacde062f09a903423153213b1e47f97e9b3")
+    hex.push("94e635ce2fb04e8553e6f9bca91525ab68f83008076e2932b67286a5ef79e037adc0b2b5bbd1a1c984dd4c7a002be4fe")
+    hex.push("90488c50df385edcc9ea5f38fabd5cfcb7")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+fn test_leaf_wrong_cert() -> Vec<u8> {
+    let hex = ""
+    hex.push("3082033f30820227a00302010202145bba47fd49263ff7ff83ffb9aa4332e0c9b04e3b300d06092a864886f70d01010b")
+    hex.push("0500301d311b301906035504030c12426c6f6f64737461636b2054657374204341301e170d3237303130313038313330")
+    hex.push("315a170d3336313232393038313330315a30183116301406035504030c0d6f746865722e6578616d706c653082012230")
+    hex.push("0d06092a864886f70d01010105000382010f003082010a0282010100d84f4264277251e36d683fea3e2b5e9fd7e9ab78")
+    hex.push("ac34c332c6395f5882e3b188b89919dd92eeb9dcbfe9991b4dd110da604933160ad6ba6d352968d5145f1527ff7d05cd")
+    hex.push("aeabde9d1ea756aade6a25ee7ba0ba55d2d619c62ea8d7104dffa321c79c243a6a136a1e6d29b44cd2e5880a2a5eed6a")
+    hex.push("9a568da0eaeea205edcddf23db977e9ee69396008a4bd9981c368c2816a9cd09cbe2c8aeb9a248a777064cc1ce6581b0")
+    hex.push("d967665fc8e77d35f538d322e358646f2348657246e43672b0149596555ecf1e414946eba545889f7eebc33448f933b1")
+    hex.push("7fe931d0f1bf4f5d91c45c0124b01d5684ba93802f710e3180f100c3abdccbce009d95c56371100e7e375c4b02030100")
+    hex.push("01a37c307a30180603551d110411300f820d6f746865722e6578616d706c6530130603551d25040c300a06082b060105")
+    hex.push("0507030130090603551d1304023000301d0603551d0e0416041436fff747f84fb6b3bbfd8d2e7d7a685cf7620bf0301f")
+    hex.push("0603551d23041830168014aac5d7cf3cec6c95d4fda4e13631763be0594821300d06092a864886f70d01010b05000382")
+    hex.push("01010083e792a43763f1f2daeb1ed0f1ed149c79bf5976d012acd1bca8afe6c2b6699f63b8f0d1e0c54ca89298c5f25d")
+    hex.push("7ba5aa5e5d8381f5d2ae5f5b5c2bb64753a9c5a560cad87d4a1b051768747c25465b411e36288f08c840097e2c7ebf17")
+    hex.push("03b12f271478784308d4b2c0ad4c82882a9c08f4aeb6fa41a4e7cb37b730edd9887b4e780a489809f0719b8b1de865d6")
+    hex.push("fd830fc42840837b5ce92d2ce65decbf8c18ef0e2c5f0939057962899920889c272a1f07aeca34aa94915aab683511b5")
+    hex.push("1178a98562319c7693bf1c70fdf22ebcc35cc8a15e75fee91146a70e7f2b599ee15993147470e41f8e3b403b2b7803e6")
+    hex.push("128404a7c639280e01ec42a97888d0150d2083")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+fn test_ed_cert() -> Vec<u8> {
+    let hex = ""
+    hex.push("3082017030820122a00302010202140d842e97f09edbd0a086e9f603953163b709d4a7300506032b6570301431123010")
+    hex.push("06035504030c096c6f63616c686f7374301e170d3237303130313038313330315a170d3336313232393038313330315a")
+    hex.push("30143112301006035504030c096c6f63616c686f7374302a300506032b6570032100e539a1bfbb6906f848a03d1511c2")
+    hex.push("61dfd453d963c301e8a88fc073e7b23dc6d4a38185308182301d0603551d0e041604145ca0d3625cc6ed18f480c0531c")
+    hex.push("3571892e5d395c301f0603551d230418301680145ca0d3625cc6ed18f480c0531c3571892e5d395c301a0603551d1104")
+    hex.push("13301182096c6f63616c686f737487047f00000130130603551d25040c300a06082b06010505070301300f0603551d13")
+    hex.push("0101ff040530030101ff300506032b657003410027cf4374e0691ffcec644a45b70fa18a7aaaaac0b027f76585dd52d8")
+    hex.push("909455b21ca6300f3ed15b02ed57b2974e4960b9a90014af3a32b8d0a822ee2aa0b6890e")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+fn test_client_ed_cert() -> Vec<u8> {
+    let hex = ""
+    hex.push("3082022a30820112a00302010202145bba47fd49263ff7ff83ffb9aa4332e0c9b04e3c300d06092a864886f70d01010b")
+    hex.push("0500301d311b301906035504030c12426c6f6f64737461636b2054657374204341301e170d3237303130313038313330")
+    hex.push("315a170d3336313232393038313330315a30173115301306035504030c0c71756575652d636c69656e74302a30050603")
+    hex.push("2b6570032100b29a59c2cfabd76d37ce2255dc66faeedb6aad0e711117e12345c8e0f782b86fa362306030130603551d")
+    hex.push("25040c300a06082b0601050507030230090603551d1304023000301d0603551d0e041604141f1794dc6452cf91921632")
+    hex.push("5826e30cecfd6150ea301f0603551d23041830168014aac5d7cf3cec6c95d4fda4e13631763be0594821300d06092a86")
+    hex.push("4886f70d01010b050003820101007e3b4903d9f700c593ff8d529719b7e741b36e8e111daadb858a312b2a59d4c5850d")
+    hex.push("74ef1d687839a491c20eafd32bd04df178bfb1ba703ecc6f6aec15dbf5f3e5f1077253b397c041a49b383182a17ccb49")
+    hex.push("4f5c96c6868509cd6f64052bfea684d8312b918101d5aaeb06a351fa0e11b38192cdb14a7d98a65b3453175ef2f1b93f")
+    hex.push("9ae758608ab0abc9bf121b46c3fdd1450e6176a7958e52dfa903cfddfed23df8b3e0730c380abf6f3c025a9ceaf9dc54")
+    hex.push("e41763bab5506bbe0de18cd43052d8a30fe45fc0558f8e70ce12bb8884a485b2ed877ca6ce3f5f46a23495b52ece2c9e")
+    hex.push("0fb8dfd9bdb76d5ca50939fcceb39ff81e2d9d676aa6727dd0108b991ae0")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+fn test_ed_seed() -> Vec<u8> {
+    let hex = ""
+    hex.push("6017388c48c8f35f42bd8fa00c4efe3da27ca463fbb9a44327382856d12077f2")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+fn test_client_ed_seed() -> Vec<u8> {
+    let hex = ""
+    hex.push("2ed28f8685e41a5322e1094f7d490e7286b0fe41f2ed697022c40eff33635be4")
+    match tls_hex_decode(hex) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+test "sasl scram sha256 rfc7677 vector" {
+    let scram = match sasl_scram_client_first(SASL_SCRAM_SHA256,
+            "user", "pencil", "rOprNGfwEbeRWgbNEkqO") {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m.is_empty()
+            SaslScramClient {
+                mechanism: "", username: "", password: "",
+                client_nonce: "", client_first_bare: "",
+            }
+        },
+    }
+    assert scram.first_message()
+        == std.bytes.of_str("n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+    let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let client_final = match scram.answer_server_first(
+            std.bytes.of_str(server_first)) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m.is_empty()
+            Vec.new<u8>()
+        },
+    }
+    assert client_final == std.bytes.of_str(
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+    let verified = match scram.verify_server_final(std.bytes.of_str(
+            "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    assert verified
+    // The server-side check accepts the same exchange and rejects
+    // a wrong password.
+    let server_final = match sasl_scram_server_verify(SASL_SCRAM_SHA256,
+            "pencil", scram.first_message(), server_first, client_final) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m.is_empty()
+            Vec.new<u8>()
+        },
+    }
+    assert server_final == std.bytes.of_str(
+        "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+    let wrong = sasl_scram_server_verify(SASL_SCRAM_SHA256,
+        "pen", scram.first_message(), server_first, client_final)
+    assert wrong is .Err(_)
+}
+
+test "sasl scram adversarial server messages refused" {
+    let scram = match sasl_scram_client_first(SASL_SCRAM_SHA512,
+            "user", "pencil", "rOprNGfwEbeRWgbNEkqO") {
+        .Ok(v) => v,
+        .Err(_) => SaslScramClient {
+            mechanism: "", username: "", password: "",
+            client_nonce: "", client_first_bare: "",
+        },
+    }
+    // Nonce not extending the client nonce.
+    let bad_nonce = scram.answer_server_first(std.bytes.of_str(
+        "r=AAAAAAAAAAAAAAAAAAAAAA,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+    assert bad_nonce is .Err(_)
+    // Iteration count below the RFC floor and above the cap.
+    let low = scram.answer_server_first(std.bytes.of_str(
+        "r=rOprNGfwEbeRWgbNEkqOxyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=100"))
+    assert low is .Err(_)
+    let high = scram.answer_server_first(std.bytes.of_str(
+        "r=rOprNGfwEbeRWgbNEkqOxyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=9999999"))
+    assert high is .Err(_)
+    // Mandatory extension and non-base64 salt.
+    let mandatory = scram.answer_server_first(std.bytes.of_str(
+        "m=ext,r=rOprNGfwEbeRWgbNEkqOxyz,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+    assert mandatory is .Err(_)
+    let bad_salt = scram.answer_server_first(std.bytes.of_str(
+        "r=rOprNGfwEbeRWgbNEkqOxyz,s=!!!,i=4096"))
+    assert bad_salt is .Err(_)
+    // PLUS (channel binding) mechanisms are not silently downgraded.
+    let plus = sasl_scram_client_first("SCRAM-SHA-256-PLUS",
+        "user", "pencil", "rOprNGfwEbeRWgbNEkqO")
+    assert plus is .Err(_)
+    // Server-final error and wrong verifier.
+    let scram2 = match sasl_scram_client_first(SASL_SCRAM_SHA256,
+            "user", "pencil", "rOprNGfwEbeRWgbNEkqO") {
+        .Ok(v) => v,
+        .Err(_) => scram,
+    }
+    let _ = scram2.answer_server_first(std.bytes.of_str(
+        "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))
+    assert scram2.verify_server_final(
+        std.bytes.of_str("e=invalid-proof")) is .Err(_)
+    assert scram2.verify_server_final(std.bytes.of_str(
+        "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")) is .Err(_)
+}
+
+test "kafka record batch round trip and corruption refused" {
+    let records: Vec<KafkaRecord> = [
+        kafka_record_text(.Some("k1"), "hello"),
+        KafkaRecord {
+            key: .None,
+            value: .None,
+            headers: [KafkaHeader {
+                key: "trace", value: .Some(std.bytes.of_str("abc")),
+            }],
+            timestamp_delta: 5,
+            offset_delta: 0,
+        },
+    ]
+    let batch = kafka_encode_record_batch(1700000000000, records)?
+    let decoded = kafka_decode_record_batches(batch)?
+    assert decoded.len() == 1
+    assert decoded[0].records.len() == 2
+    assert decoded[0].base_timestamp == 1700000000000
+    assert decoded[0].max_timestamp == 1700000000005
+    assert decoded[0].last_offset_delta == 1
+    assert (decoded[0].records[0].key ?? Vec.new<u8>()) == std.bytes.of_str("k1")
+    assert (decoded[0].records[0].value ?? Vec.new<u8>()) == std.bytes.of_str("hello")
+    assert decoded[0].records[1].value is .None
+    assert decoded[0].records[1].headers.len() == 1
+    assert decoded[0].records[1].headers[0].key == "trace"
+    // CRC vector for the batch CRC itself.
+    assert kafka_crc32c_bytes(std.bytes.of_str("123456789")) == 3808858755
+    // One flipped payload byte breaks the CRC.
+    let damaged = batch.clone()
+    damaged[damaged.len() - 1] = damaged[damaged.len() - 1] ^ 1
+    assert (match try kafka_decode_record_batches(damaged) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    })
+    // A compression attribute is refused, not misread. Attributes
+    // sit at offset 21 (base 8 + length 4 + epoch 4 + magic 1 +
+    // crc 4); fixing the CRC after setting gzip bits isolates the
+    // compression refusal from the CRC refusal.
+    let compressed = batch.clone()
+    compressed[22] = 1
+    let crc = kafka_crc32c_bytes(compressed.slice(21, compressed.len()))
+    compressed[17] = (crc / 16777216).to_u8()
+    compressed[18] = (crc / 65536 % 256).to_u8()
+    compressed[19] = (crc / 256 % 256).to_u8()
+    compressed[20] = (crc % 256).to_u8()
+    assert (match try kafka_decode_record_batches(compressed) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    })
+    // Empty blob is zero batches; a truncated batch is refused.
+    assert kafka_decode_record_batches([])?.len() == 0
+    assert (match try kafka_decode_record_batches(
+            batch.slice(0, batch.len() - 3)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    })
+}
+
+test "kafka produce fetch api versions sasl codecs round trip" {
+    let produce = KafkaProduceRequest {
+        acks: 0 - 1,
+        timeout_ms: 5000,
+        topics: [KafkaProduceTopic {
+            name: "jobs",
+            partitions: [KafkaProducePartition {
+                index: 2,
+                records: kafka_encode_record_batch(1000,
+                    [kafka_record_text(.None, "x")])?,
+            }],
+        }],
+    }
+    let produce_body = kafka_encode_produce_request_v9_body(produce)?
+    let produce_back = kafka_decode_produce_request_v9_body(produce_body)?
+    assert produce_back.acks == 0 - 1
+    assert produce_back.topics[0].partitions[0].index == 2
+    let fetch = KafkaFetchRequest {
+        max_wait_ms: 100,
+        min_bytes: 1,
+        max_bytes: 1048576,
+        isolation_level: 1,
+        topics: [KafkaFetchTopic {
+            name: "jobs",
+            partitions: [KafkaFetchPartition {
+                index: 2, fetch_offset: 42, partition_max_bytes: 65536,
+            }],
+        }],
+    }
+    let fetch_back = kafka_decode_fetch_request_v12_body(
+        kafka_encode_fetch_request_v12_body(fetch)?)?
+    assert fetch_back.topics[0].partitions[0].fetch_offset == 42
+    assert fetch_back.isolation_level == 1
+    let versions = kafka_decode_api_versions_response_v3_body(
+        kafka_encode_api_versions_response_v3_body(KafkaApiVersionsResponse {
+            error_code: 0,
+            api_keys: [KafkaApiVersionRange {
+                api_key: 0, min_version: 0, max_version: 9,
+            }],
+            throttle_time_ms: 0,
+        })?)?
+    assert versions.api_keys[0].max_version == 9
+    let handshake = kafka_decode_sasl_handshake_response_v1_body(
+        kafka_encode_sasl_handshake_response_v1_body(
+            KafkaSaslHandshakeResponse {
+                error_code: 0, mechanisms: ["PLAIN", "SCRAM-SHA-256"],
+            })?)?
+    assert handshake.mechanisms.len() == 2
+    // Trailing bytes and illegal topic names are refused.
+    let trailing = w_cat(produce_body, [0])
+    assert (match try kafka_decode_produce_request_v9_body(trailing) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    })
+    let bad_topic = KafkaProduceRequest {
+        acks: 1,
+        timeout_ms: 1000,
+        topics: [KafkaProduceTopic {
+            name: "bad topic!",
+            partitions: [KafkaProducePartition { index: 0, records: [1] }],
+        }],
+    }
+    assert (match try kafka_encode_produce_request_v9_body(bad_topic) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    })
+}
+
+test "amqp topology codecs round trip" {
+    let declare = amqp_encode_queue_declare(1, amqp_queue_declare("jobs"))?
+    let declare_method = amqp_decode_method(
+        amqp_decode_frame(declare, 1048576)?.frame)?
+    let declare_back = amqp_decode_queue_declare(declare_method)?
+    assert declare_back.queue == "jobs" && declare_back.durable
+    let bind = amqp_encode_queue_bind(1, AmqpQueueBind {
+        queue: "jobs", exchange: "ex", routing_key: "email",
+        no_wait: false, arguments: [],
+    })?
+    let bind_back = amqp_decode_queue_bind(amqp_decode_method(
+        amqp_decode_frame(bind, 1048576)?.frame)?)?
+    assert bind_back.routing_key == "email"
+    let get_ok = amqp_encode_basic_get_ok(1, AmqpBasicGetOk {
+        delivery_tag: 7, redelivered: true, exchange: "ex",
+        routing_key: "email", message_count: 3,
+    })?
+    let get_back = amqp_decode_basic_get_ok(amqp_decode_method(
+        amqp_decode_frame(get_ok, 1048576)?.frame)?)?
+    assert get_back.delivery_tag == 7 && get_back.message_count == 3
+    // AMQPLAIN response is a LOGIN/PASSWORD table.
+    let amqplain = amqp_amqplain_response("guest", "guest")?
+    let table_reader = WireReader.new(amqplain)
+    let table = table_reader.amqp_table(0)?
+    assert table.len() == 2 && table[0].name == "LOGIN"
+        && table[0].text == "guest" && table[1].name == "PASSWORD"
+}
+
+test "tls x509 chain hostname and pin verification" {
+    let ca = tls_parse_certificate(test_ca_cert())?
+    assert ca.is_ca
+    let leaf = tls_parse_certificate(test_leaf_rsa_cert())?
+    assert tls_hostname_matches(leaf, "localhost")
+    assert tls_hostname_matches(leaf, "127.0.0.1")
+    assert !tls_hostname_matches(leaf, "other.example")
+    let now: i64 = 1800000000
+    assert tls_verify_chain(leaf, [], [test_ca_cert()], now,
+        "1.3.6.1.5.5.7.3.1").is_empty()
+    let ec_leaf = tls_parse_certificate(test_leaf_ec_cert())?
+    assert tls_verify_chain(ec_leaf, [], [test_ca_cert()], now,
+        "1.3.6.1.5.5.7.3.1").is_empty()
+    // Wrong anchor, wrong host, expired leaf, wrong EKU role.
+    assert !tls_verify_chain(leaf, [], [test_ed_cert()], now,
+        "1.3.6.1.5.5.7.3.1").is_empty()
+    let wrong = tls_parse_certificate(test_leaf_wrong_cert())?
+    assert !tls_hostname_matches(wrong, "localhost")
+    let short = tls_parse_certificate(test_leaf_short_cert())?
+    assert !tls_verify_chain(short, [], [test_ca_cert()], now,
+        "1.3.6.1.5.5.7.3.1").is_empty()
+    assert !tls_verify_chain(leaf, [], [test_ca_cert()], now,
+        "1.3.6.1.5.5.7.3.2").is_empty()
+    // SPKI pin of the RSA leaf.
+    let pin = tls_vec32(std.crypto.sha256(leaf.spki))
+    assert pin.len() == 32
+    let config = tls_config("localhost")
+    config.pinned_spki_sha256 = pin
+    assert tls_validate_client_config(config) is .Ok(_)
+    let bare = tls_config("localhost")
+    assert tls_validate_client_config(bare) is .Err(_)
+}
+
+test "client config refusals before dial" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // PLAIN to a non-loopback host over plaintext.
+        let amqp = amqp_config("broker.example.com")
+        let r1 = match amqp_connect(amqp) {
+            .Ok(c) => { let _ = c.close(); "" },
+            .Err(m) => m,
+        }
+        assert r1.contains("clear")
+        let kafka = kafka_config("broker.example.com")
+        kafka.sasl_mechanism = "PLAIN"
+        kafka.username = "u"
+        kafka.password = "p"
+        let r2 = match kafka_connect(kafka) {
+            .Ok(c) => { c.close(); "" },
+            .Err(m) => m,
+        }
+        assert r2.contains("clear")
+        // TLS without anchors or pin.
+        let kafka_tls = kafka_config("127.0.0.1")
+        kafka_tls.port = 1
+        kafka_tls.tls = .Some(tls_config("localhost"))
+        let r3 = match kafka_connect(kafka_tls) {
+            .Ok(c) => { c.close(); "" },
+            .Err(m) => m,
+        }
+        assert r3.contains("ca_certs")
+        // EXTERNAL without TLS client certificate.
+        let external = amqp_config("127.0.0.1")
+        external.sasl_mechanism = "EXTERNAL"
+        let r4 = match amqp_connect(external) {
+            .Ok(c) => { let _ = c.close(); "" },
+            .Err(m) => m,
+        }
+        assert r4.contains("EXTERNAL")
+    }
+}
+
+// ---------- fake brokers: Kafka SCRAM + produce/fetch ----------
+
+fn conn_read_exact(mut conn: BrokerConn, mut buffer: Vec<u8>, n: u64)
+        -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    if n > 1048576 { return [] }
+    loop {
+        if buffer.len() >= n { break }
+        let filled = if conn.use_tls {
+            conn.tls.fill(conn.fd, mut buffer, 10000)
+        } else {
+            broker_fill_budget(conn.fd, mut buffer, 10000)
+        }
+        if filled != 0 { return [] }
+    }
+    let out = buffer.slice(0, n)
+    buffer = buffer.slice(n, buffer.len())
+    out
+}
+
+fn conn_kafka_frame(mut conn: BrokerConn, mut buffer: Vec<u8>) -> Vec<u8>
+        needs { std.sys.Net, std.sys.Clock } {
+    let head = conn_read_exact(mut conn, mut buffer, 4)
+    if head.len() < 4 { return [] }
+    let size = head[0].to_u64() * 16777216 + head[1].to_u64() * 65536
+        + head[2].to_u64() * 256 + head[3].to_u64()
+    if size > 1048576 { return [] }
+    let payload = conn_read_exact(mut conn, mut buffer, size)
+    w_cat(head, payload)
+}
+
+fn conn_send_checked(summary: str, name: str, mut conn: BrokerConn,
+        bytes: Vec<u8>) -> str needs { std.sys.Net, std.sys.Clock } {
+    if bytes.is_empty() { return check(summary, "send-${name}-encode", false) }
+    let sent = if conn.use_tls {
+        match conn.tls.send_bytes(conn.fd, bytes, 10000) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    } else {
+        broker_send_budget(conn.fd, bytes, 10000)
+    }
+    check(summary, "send-${name}", sent)
+}
+
+fn kafka_scram_produce_fetch_broker(mut conn: BrokerConn) -> str
+        needs { std.sys.Net, std.sys.Clock } {
+    let summary = ""
+    let buffer = Vec.new<u8>()
+    // ApiVersions
+    let frame = conn_kafka_frame(mut conn, mut buffer)
+    let request = match try kafka_decode_request_frame(frame, true, 1048576) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:api-versions-decode;",
+    }
+    summary = check(summary, "api-versions",
+        request.header.api_key == KAFKA_API_API_VERSIONS)
+    let versions_body = kafka_encode_api_versions_response_v3_body(
+        KafkaApiVersionsResponse {
+            error_code: 0,
+            api_keys: [
+                KafkaApiVersionRange { api_key: 0, min_version: 0, max_version: 9 },
+                KafkaApiVersionRange { api_key: 1, min_version: 0, max_version: 12 },
+                KafkaApiVersionRange { api_key: 3, min_version: 0, max_version: 9 },
+                KafkaApiVersionRange { api_key: 17, min_version: 0, max_version: 1 },
+                KafkaApiVersionRange { api_key: 18, min_version: 0, max_version: 3 },
+                KafkaApiVersionRange { api_key: 36, min_version: 0, max_version: 1 },
+            ],
+            throttle_time_ms: 0,
+        }) ?? []
+    summary = conn_send_checked(summary, "api-versions-response", mut conn,
+        kafka_encode_response_frame(request.header.correlation_id,
+            false, versions_body) ?? [])
+    // SASL handshake
+    let frame = conn_kafka_frame(mut conn, mut buffer)
+    let request = match try kafka_decode_request_frame(frame, true, 1048576) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:sasl-handshake-decode;",
+    }
+    let mechanism = match try kafka_decode_sasl_handshake_request_v1_body(request.body) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    summary = check(summary, "sasl-mechanism", mechanism == "SCRAM-SHA-256")
+    summary = conn_send_checked(summary, "sasl-handshake-response", mut conn,
+        kafka_encode_response_frame(request.header.correlation_id, true,
+            kafka_encode_sasl_handshake_response_v1_body(
+                KafkaSaslHandshakeResponse {
+                    error_code: 0, mechanisms: ["SCRAM-SHA-256"],
+                }) ?? []) ?? [])
+    // SCRAM client-first -> server-first
+    let frame = conn_kafka_frame(mut conn, mut buffer)
+    let request = match try kafka_decode_request_frame(frame, true, 1048576) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:scram-first-decode;",
+    }
+    let client_first = match try kafka_decode_sasl_authenticate_request_v1_body(request.body) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let client_first_text = match try std.text.from_utf8_slice(client_first.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let client_nonce = sasl_attr(client_first_text, "r") ?? ""
+    summary = check(summary, "scram-client-nonce", client_nonce.len() >= 16)
+    let server_first = "r=${client_nonce}serverNonce123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    summary = conn_send_checked(summary, "scram-server-first", mut conn,
+        kafka_encode_response_frame(request.header.correlation_id, true,
+            kafka_encode_sasl_authenticate_response_v1_body(
+                KafkaSaslAuthenticateResponse {
+                    error_code: 0,
+                    error_message: .None,
+                    auth_bytes: std.bytes.of_str(server_first),
+                    session_lifetime_ms: 3600000,
+                }) ?? []) ?? [])
+    // SCRAM client-final -> server-final (proof verified for real)
+    let frame = conn_kafka_frame(mut conn, mut buffer)
+    let request = match try kafka_decode_request_frame(frame, true, 1048576) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:scram-final-decode;",
+    }
+    let client_final = match try kafka_decode_sasl_authenticate_request_v1_body(request.body) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let server_final = match sasl_scram_server_verify(SASL_SCRAM_SHA256,
+            "wonderland", client_first, server_first, client_final) {
+        .Ok(v) => v,
+        .Err(m) => {
+            summary = check(summary, "scram-proof-${m}", false)
+            Vec.new<u8>()
+        },
+    }
+    summary = check(summary, "scram-proof", !server_final.is_empty())
+    summary = conn_send_checked(summary, "scram-server-final", mut conn,
+        kafka_encode_response_frame(request.header.correlation_id, true,
+            kafka_encode_sasl_authenticate_response_v1_body(
+                KafkaSaslAuthenticateResponse {
+                    error_code: 0,
+                    error_message: .None,
+                    auth_bytes: server_final,
+                    session_lifetime_ms: 3600000,
+                }) ?? []) ?? [])
+    // Produce
+    let frame = conn_kafka_frame(mut conn, mut buffer)
+    let request = match try kafka_decode_request_frame(frame, true, 1048576) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:produce-decode;",
+    }
+    summary = check(summary, "produce-api",
+        request.header.api_key == KAFKA_API_PRODUCE
+            && request.header.api_version == 9)
+    let produce = match try kafka_decode_produce_request_v9_body(request.body) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:produce-body;",
+    }
+    let stored = produce.topics[0].partitions[0].records.clone()
+    let batches = match try kafka_decode_record_batches(stored) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<KafkaRecordBatch>(),
+    }
+    summary = check(summary, "produce-records",
+        batches.len() == 1 && batches[0].records.len() == 2
+            && (batches[0].records[0].value ?? Vec.new<u8>())
+                == std.bytes.of_str("job-one"))
+    summary = conn_send_checked(summary, "produce-response", mut conn,
+        kafka_encode_response_frame(request.header.correlation_id, true,
+            kafka_encode_produce_response_v9_body(KafkaProduceResponse {
+                topics: [KafkaProduceTopicResponse {
+                    name: "jobs",
+                    partitions: [KafkaProducePartitionResponse {
+                        index: 0, error_code: 0, base_offset: 42,
+                        log_append_time_ms: 0 - 1, log_start_offset: 0,
+                        error_message: .None,
+                    }],
+                }],
+                throttle_time_ms: 0,
+            }) ?? []) ?? [])
+    // Fetch at offset 42 returns the stored batch at base 42.
+    let frame = conn_kafka_frame(mut conn, mut buffer)
+    let request = match try kafka_decode_request_frame(frame, true, 1048576) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:fetch-decode;",
+    }
+    let fetch = match try kafka_decode_fetch_request_v12_body(request.body) {
+        .Ok(v) => v,
+        .Err(_) => return "${summary}FAIL:fetch-body;",
+    }
+    summary = check(summary, "fetch-offset",
+        fetch.topics[0].partitions[0].fetch_offset == 42)
+    let records = stored.clone()
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        records[i] = 0
+        i = i + 1
+    }
+    records[7] = 42
+    summary = conn_send_checked(summary, "fetch-response", mut conn,
+        kafka_encode_response_frame(request.header.correlation_id, true,
+            kafka_encode_fetch_response_v12_body(KafkaFetchResponse {
+                throttle_time_ms: 0,
+                error_code: 0,
+                session_id: 0,
+                topics: [KafkaFetchTopicResponse {
+                    name: "jobs",
+                    partitions: [KafkaFetchPartitionResponse {
+                        index: 0, error_code: 0, high_watermark: 44,
+                        last_stable_offset: 44, log_start_offset: 0,
+                        preferred_read_replica: 0 - 1, records: records,
+                    }],
+                }],
+            }) ?? []) ?? [])
+    summary
+}
+
+fn kafka_scram_client_script(port: u64, tls: Option<TlsConfig>) -> str
+        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    let summary = ""
+    let config = kafka_config("127.0.0.1")
+    config.port = port
+    config.connect_timeout_ms = 5000
+    config.sasl_mechanism = "SCRAM-SHA-256"
+    config.username = "alice"
+    config.password = "wonderland"
+    config.tls = tls.clone()
+    let client = match kafka_connect(config) {
+        .Ok(v) => v,
+        .Err(m) => return "FAIL:connect:${m};",
+    }
+    summary = check(summary, "api-versions-stored",
+        client.api_versions.len() == 6)
+    let produced = match client.produce("jobs", 0, [
+            kafka_record_text(.Some("k1"), "job-one"),
+            kafka_record_text(.None, "job-two"),
+        ], 1700000000000, 0 - 1, 5000) {
+        .Ok(v) => v,
+        .Err(m) => {
+            client.close()
+            return "${summary}FAIL:produce:${m};"
+        },
+    }
+    summary = check(summary, "base-offset", produced.base_offset == 42)
+    let fetched = match client.fetch("jobs", 0, 42, 1048576, 1000) {
+        .Ok(v) => v,
+        .Err(m) => {
+            client.close()
+            return "${summary}FAIL:fetch:${m};"
+        },
+    }
+    summary = check(summary, "fetched-batches", fetched.batches.len() == 1)
+    if fetched.batches.len() == 1 {
+        summary = check(summary, "fetched-offset",
+            fetched.batches[0].base_offset == 42)
+        summary = check(summary, "fetched-values",
+            fetched.batches[0].records.len() == 2
+                && (fetched.batches[0].records[1].value ?? Vec.new<u8>())
+                    == std.bytes.of_str("job-two"))
+    }
+    summary = check(summary, "high-watermark",
+        fetched.response.high_watermark == 44)
+    client.close()
+    summary
+}
+
+test "kafka scram produce fetch against fake broker" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let summaries = try { with_timeout(std.time.seconds(20)) {
+            run_kafka_scram_test(.None, .None)
+        } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-kafka-scram;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:scram-proof;")
+        assert summaries.contains("ok:fetched-values;")
+    }
+}
+
+
+fn kafka_scram_broker_accept(listener: std.os.Fd,
+        tls_server: Option<TlsServerConfig>) -> str
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let accepted = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept;",
+    }
+    let conn = BrokerConn { fd: move accepted }
+    if tls_server.is_some() {
+        let server_config = tls_server.clone() ?? TlsServerConfig {}
+        let state = match tls_server_handshake(conn.fd, server_config, 10000) {
+            .Ok(v) => v,
+            .Err(m) => {
+                let BrokerConn { fd, tls: _tls, use_tls: _use_tls } = move conn
+                std.sys.Net.close_quiet(move fd)
+                return "FAIL:tls-server:${m};"
+            },
+        }
+        conn.tls = move state
+        conn.use_tls = true
+    }
+    let result = kafka_scram_produce_fetch_broker(mut conn)
+    if conn.use_tls {
+        conn.tls.close_notify(conn.fd, 1000)
+    }
+    let BrokerConn { fd, tls: _tls2, use_tls: _use_tls2 } = move conn
+    std.sys.Net.close_quiet(move fd)
+    result
+}
+
+fn run_kafka_scram_test(tls_server: Option<TlsServerConfig>,
+        tls_client: Option<TlsConfig>) -> str
+        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let broker = fork {
+            kafka_scram_broker_accept(listener, tls_server.clone())
+        }
+        let client_summary = kafka_scram_client_script(port, tls_client)
+        let broker_summary = std.tasks.Task.join_ok(move broker)
+        summaries = "client[${client_summary}]broker[${broker_summary}]"
+    }
+    summaries
+}
+
+test "kafka scram produce fetch over tls against fake broker" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let server_config = TlsServerConfig {
+            cert_chain: [test_ed_cert()],
+            key_ed25519_seed: test_ed_seed(),
+            now_unix: 1800000000,
+        }
+        let client_tls = tls_config("localhost")
+        client_tls.ca_certs = [test_ed_cert()]
+        client_tls.now_unix = 1800000000
+        let summaries = try { with_timeout(std.time.seconds(20)) {
+            run_kafka_scram_test(.Some(server_config.clone()), .Some(client_tls.clone()))
+        } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-kafka-tls;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:scram-proof;")
+        assert summaries.contains("ok:fetched-values;")
+    }
+}
+
+// ---------- fake brokers: AMQP topology / confirm / get / tx ----------
+
+fn conn_amqp_frame(mut conn: BrokerConn, mut buffer: Vec<u8>)
+        -> Option<AmqpFrame> needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if buffer.len() >= 7 {
+            let size = buffer[3].to_u64() * 16777216
+                + buffer[4].to_u64() * 65536 + buffer[5].to_u64() * 256
+                + buffer[6].to_u64()
+            if size > 1048576 { return .None }
+            if buffer.len() >= 7 + size + 1 {
+                let decoded = match try amqp_decode_frame(buffer, 1048576) {
+                    .Ok(v) => v,
+                    .Err(_) => return .None,
+                }
+                buffer = buffer.slice(decoded.consumed, buffer.len())
+                return .Some(decoded.frame)
+            }
+        }
+        let filled = if conn.use_tls {
+            conn.tls.fill(conn.fd, mut buffer, 10000)
+        } else {
+            broker_fill_budget(conn.fd, mut buffer, 10000)
+        }
+        if filled != 0 { return .None }
+    }
+}
+
+fn conn_amqp_method(mut conn: BrokerConn, mut buffer: Vec<u8>)
+        -> Option<AmqpMethod> needs { std.sys.Net, std.sys.Clock } {
+    let frame = conn_amqp_frame(mut conn, mut buffer)
+    if frame is .None { return .None }
+    match try amqp_decode_method(
+            frame ?? AmqpFrame { frame_type: 0, channel: 0, payload: [] }) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn amqp_method_or_empty(move method: Option<AmqpMethod>) -> AmqpMethod {
+    method ?? AmqpMethod { channel: 0, class_id: 0, method_id: 0, args: [] }
+}
+
+// Handshake half of the scripted AMQP broker, over plain or TLS
+// transport. mode selects the mechanism the client must use; the
+// SCRAM proof is verified for real before tune is sent.
+fn amqp_broker_handshake(mut conn: BrokerConn, mut buffer: Vec<u8>,
+        summary_in: str, mode: str) -> str
+        needs { std.sys.Net, std.sys.Clock } {
+    let summary = summary_in.clone()
+    let header = conn_read_exact(mut conn, mut buffer, 8)
+    summary = check(summary, "protocol-header",
+        header == amqp_protocol_header())
+    summary = conn_send_checked(summary, "connection-start", mut conn,
+        amqp_encode_connection_start(0, AmqpConnectionStart {
+            version_major: 0,
+            version_minor: 9,
+            server_properties: [amqp_field_str("product", "fake-broker")],
+            mechanisms: mode.clone(),
+            locales: "en_US",
+        }) ?? [])
+    let start_ok = match try amqp_decode_connection_start_ok_bytes(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+        .Ok(v) => v,
+        .Err(_) => AmqpStartOkBytes {
+            mechanism: "", response: [], locale: "",
+        },
+    }
+    summary = check(summary, "start-ok-mechanism",
+        start_ok.mechanism == mode)
+    if mode == "PLAIN" {
+        summary = check(summary, "plain-response",
+            start_ok.response == std.bytes.of_str(
+                amqp_plain_response("guest", "guest")))
+    } else if mode == "AMQPLAIN" {
+        let reader = WireReader.new(start_ok.response.clone())
+        let table = match try reader.amqp_table(0) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<AmqpField>(),
+        }
+        summary = check(summary, "amqplain-table",
+            table.len() == 2 && table[0].name == "LOGIN"
+                && table[0].text == "guest"
+                && table[1].name == "PASSWORD")
+    } else if mode == "EXTERNAL" {
+        summary = check(summary, "external-empty-response",
+            start_ok.response.is_empty())
+        summary = check(summary, "external-client-cert",
+            !conn.tls.peer_cert.is_empty())
+    } else {
+        // SCRAM-SHA-256 via connection.secure / secure-ok.
+        let client_first = start_ok.response.clone()
+        let client_first_text = match try std.text.from_utf8_slice(
+                client_first.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => "",
+        }
+        let client_nonce = sasl_attr(client_first_text, "r") ?? ""
+        summary = check(summary, "scram-client-nonce",
+            client_nonce.len() >= 16)
+        let server_first = "r=${client_nonce}serverNonce123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+        summary = conn_send_checked(summary, "connection-secure",
+            mut conn, amqp_encode_connection_secure(
+                std.bytes.of_str(server_first)) ?? [])
+        let secure_ok = match try amqp_decode_connection_secure_ok(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+        let server_final = match sasl_scram_server_verify(
+                SASL_SCRAM_SHA256, "wonderland", client_first,
+                server_first, secure_ok) {
+            .Ok(v) => v,
+            .Err(m) => {
+                summary = check(summary, "scram-proof-${m}", false)
+                Vec.new<u8>()
+            },
+        }
+        summary = check(summary, "scram-proof", !server_final.is_empty())
+        summary = conn_send_checked(summary, "connection-secure-final",
+            mut conn, amqp_encode_connection_secure(server_final) ?? [])
+    }
+    summary = conn_send_checked(summary, "connection-tune", mut conn,
+        amqp_encode_connection_tune(AmqpConnectionTune {
+            channel_max: 16, frame_max: 131072, heartbeat_seconds: 30,
+        }) ?? [])
+    let _tune_ok = conn_amqp_method(mut conn, mut buffer)
+    let open = match try amqp_decode_connection_open(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+        .Ok(v) => v,
+        .Err(_) => AmqpConnectionOpen { virtual_host: "" },
+    }
+    summary = check(summary, "open-vhost", open.virtual_host == "/")
+    summary = conn_send_checked(summary, "connection-open-ok", mut conn,
+        amqp_encode_connection_open_ok() ?? [])
+    summary
+}
+
+fn amqp_broker_read_publish(mut conn: BrokerConn, mut buffer: Vec<u8>,
+        summary_in: str, name: str) -> str
+        needs { std.sys.Net, std.sys.Clock } {
+    let summary = summary_in.clone()
+    let publish = match try amqp_decode_basic_publish(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+        .Ok(v) => v,
+        .Err(_) => AmqpBasicPublish {
+            exchange: "", routing_key: "", mandatory: false,
+            immediate: false,
+        },
+    }
+    summary = check(summary, "${name}-routing",
+        publish.exchange == "ex" && publish.routing_key == "email")
+    let header_frame = conn_amqp_frame(mut conn, mut buffer)
+    let content_header = match try amqp_decode_content_header(
+            header_frame ?? AmqpFrame {
+                frame_type: 0, channel: 0, payload: [],
+            }) {
+        .Ok(v) => v,
+        .Err(_) => AmqpContentHeader {
+            channel: 0, class_id: 0, body_size: 0,
+            properties: amqp_empty_properties(),
+        },
+    }
+    let body = Vec.new<u8>()
+    loop {
+        if body.len() >= content_header.body_size { break }
+        let frame = conn_amqp_frame(mut conn, mut buffer)
+        if frame is .None { break }
+        let f = frame ?? AmqpFrame { frame_type: 0, channel: 0, payload: [] }
+        if f.frame_type != AMQP_FRAME_BODY { break }
+        for b in f.payload { body.push(b) }
+    }
+    check(summary, "${name}-body", body.len() == content_header.body_size
+        && !body.is_empty())
+}
+
+fn amqp_topology_broker(mut conn: BrokerConn) -> str
+        needs { std.sys.Net, std.sys.Clock } {
+    let summary = ""
+    let buffer = Vec.new<u8>()
+    summary = amqp_broker_handshake(mut conn, mut buffer, summary,
+        "AMQPLAIN")
+    let _channel_open = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "channel-open-ok", mut conn,
+        amqp_encode_channel_open_ok(1) ?? [])
+    let exchange = match try amqp_decode_exchange_declare(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+        .Ok(v) => v,
+        .Err(_) => amqp_exchange_declare("", ""),
+    }
+    summary = check(summary, "exchange-declare",
+        exchange.exchange == "ex" && exchange.exchange_type == "direct"
+            && exchange.durable)
+    summary = conn_send_checked(summary, "exchange-declare-ok", mut conn,
+        amqp_encode_exchange_declare_ok(1) ?? [])
+    let queue = match try amqp_decode_queue_declare(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+        .Ok(v) => v,
+        .Err(_) => amqp_queue_declare(""),
+    }
+    summary = check(summary, "queue-declare",
+        queue.queue == "jobs" && queue.durable)
+    summary = conn_send_checked(summary, "queue-declare-ok", mut conn,
+        amqp_encode_queue_declare_ok(1, AmqpQueueDeclareOk {
+            queue: "jobs", message_count: 0, consumer_count: 0,
+        }) ?? [])
+    let bind = match try amqp_decode_queue_bind(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+        .Ok(v) => v,
+        .Err(_) => AmqpQueueBind {
+            queue: "", exchange: "", routing_key: "", no_wait: false,
+            arguments: [],
+        },
+    }
+    summary = check(summary, "queue-bind",
+        bind.queue == "jobs" && bind.exchange == "ex"
+            && bind.routing_key == "email")
+    summary = conn_send_checked(summary, "queue-bind-ok", mut conn,
+        amqp_encode_queue_bind_ok(1) ?? [])
+    // tx select / commit / rollback (empty-arg methods 90/10,20,30;
+    // oks are 90/11,21,31).
+    let tx_select = amqp_method_or_empty(
+        conn_amqp_method(mut conn, mut buffer))
+    summary = check(summary, "tx-select",
+        tx_select.class_id == AMQP_CLASS_TX && tx_select.method_id == 10)
+    summary = conn_send_checked(summary, "tx-select-ok", mut conn,
+        amqp_encode_method_frame(1, AMQP_CLASS_TX, 11,
+            Vec.new<u8>()) ?? [])
+    let tx_commit = amqp_method_or_empty(
+        conn_amqp_method(mut conn, mut buffer))
+    summary = check(summary, "tx-commit",
+        tx_commit.class_id == AMQP_CLASS_TX && tx_commit.method_id == 20)
+    summary = conn_send_checked(summary, "tx-commit-ok", mut conn,
+        amqp_encode_method_frame(1, AMQP_CLASS_TX, 21,
+            Vec.new<u8>()) ?? [])
+    let tx_rollback = amqp_method_or_empty(
+        conn_amqp_method(mut conn, mut buffer))
+    summary = check(summary, "tx-rollback",
+        tx_rollback.class_id == AMQP_CLASS_TX
+            && tx_rollback.method_id == 30)
+    summary = conn_send_checked(summary, "tx-rollback-ok", mut conn,
+        amqp_encode_method_frame(1, AMQP_CLASS_TX, 31,
+            Vec.new<u8>()) ?? [])
+    // Publisher confirms: first publish acked, second nacked.
+    let confirm = amqp_method_or_empty(
+        conn_amqp_method(mut conn, mut buffer))
+    summary = check(summary, "confirm-select",
+        confirm.class_id == AMQP_CLASS_CONFIRM
+            && confirm.method_id == 10)
+    summary = conn_send_checked(summary, "confirm-select-ok", mut conn,
+        amqp_encode_confirm_select_ok(1) ?? [])
+    summary = amqp_broker_read_publish(mut conn, mut buffer, summary,
+        "confirm-publish-1")
+    summary = conn_send_checked(summary, "confirm-ack", mut conn,
+        amqp_encode_basic_ack(1, AmqpBasicAck {
+            delivery_tag: 1, multiple: false,
+        }) ?? [])
+    summary = amqp_broker_read_publish(mut conn, mut buffer, summary,
+        "confirm-publish-2")
+    summary = conn_send_checked(summary, "confirm-nack", mut conn,
+        amqp_encode_basic_nack(1, AmqpBasicNack {
+            delivery_tag: 2, multiple: false, requeue: false,
+        }) ?? [])
+    // basic.get returns one message, then the queue is empty.
+    let get1 = match try amqp_decode_basic_get(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+        .Ok(v) => v,
+        .Err(_) => AmqpBasicGet { queue: "", no_ack: false },
+    }
+    summary = check(summary, "basic-get", get1.queue == "jobs")
+    summary = conn_send_checked(summary, "basic-get-ok", mut conn,
+        amqp_encode_basic_get_ok(1, AmqpBasicGetOk {
+            delivery_tag: 7, redelivered: false, exchange: "ex",
+            routing_key: "email", message_count: 0,
+        }) ?? [])
+    summary = conn_send_checked(summary, "get-content-header", mut conn,
+        amqp_encode_content_header(AmqpContentHeader {
+            channel: 1, class_id: AMQP_CLASS_BASIC, body_size: 5,
+            properties: amqp_empty_properties(),
+        }) ?? [])
+    summary = conn_send_checked(summary, "get-body", mut conn,
+        amqp_encode_frame(AMQP_FRAME_BODY, 1,
+            std.bytes.of_str("hello")) ?? [])
+    let ack = match try amqp_decode_basic_ack(
+            amqp_method_or_empty(conn_amqp_method(mut conn, mut buffer))) {
+        .Ok(v) => v,
+        .Err(_) => AmqpBasicAck { delivery_tag: 0, multiple: false },
+    }
+    summary = check(summary, "get-ack", ack.delivery_tag == 7)
+    let _get2 = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "basic-get-empty", mut conn,
+        amqp_encode_basic_get_empty(1) ?? [])
+    let _purge = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "queue-purge-ok", mut conn,
+        amqp_encode_queue_purge_ok(1, 0) ?? [])
+    let _unbind = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "queue-unbind-ok", mut conn,
+        amqp_encode_queue_unbind_ok(1) ?? [])
+    let _delete_queue = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "queue-delete-ok", mut conn,
+        amqp_encode_queue_delete_ok(1, 0) ?? [])
+    let _delete_exchange = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "exchange-delete-ok", mut conn,
+        amqp_encode_exchange_delete_ok(1) ?? [])
+    let _channel_close = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "channel-close-ok", mut conn,
+        amqp_encode_channel_close_ok(1) ?? [])
+    let _connection_close = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "connection-close-ok", mut conn,
+        amqp_encode_connection_close_ok() ?? [])
+    summary
+}
+
+fn amqp_topology_client_script(port: u64) -> str
+        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    let summary = ""
+    let config = amqp_config("127.0.0.1")
+    config.port = port
+    config.connect_timeout_ms = 5000
+    config.sasl_mechanism = "AMQPLAIN"
+    let client = match amqp_connect(config) {
+        .Ok(v) => v,
+        .Err(m) => return "FAIL:connect:${m};",
+    }
+    summary = check(summary, "open-channel",
+        client.open_channel(1) is .Ok(_))
+    summary = check(summary, "declare-exchange",
+        client.declare_exchange(1,
+            amqp_exchange_declare("ex", "direct")) is .Ok(_))
+    let declared = match client.declare_queue(1,
+            amqp_queue_declare("jobs")) {
+        .Ok(v) => v,
+        .Err(m) => {
+            let _ = client.close()
+            return "${summary}FAIL:declare-queue:${m};"
+        },
+    }
+    summary = check(summary, "declare-queue",
+        declared.queue == "jobs" && declared.message_count == 0)
+    summary = check(summary, "bind-queue", client.bind_queue(1,
+        AmqpQueueBind {
+            queue: "jobs", exchange: "ex", routing_key: "email",
+            no_wait: false, arguments: [],
+        }) is .Ok(_))
+    summary = check(summary, "tx-select", client.tx_select(1) is .Ok(_))
+    summary = check(summary, "tx-commit", client.tx_commit(1) is .Ok(_))
+    summary = check(summary, "tx-rollback",
+        client.tx_rollback(1) is .Ok(_))
+    summary = check(summary, "confirm-select",
+        client.confirm_select(1) is .Ok(_))
+    let seq = match client.publish_confirm(1, "ex", "email",
+            amqp_empty_properties(), std.bytes.of_str("job-one")) {
+        .Ok(v) => v,
+        .Err(m) => {
+            let _ = client.close()
+            return "${summary}FAIL:publish-confirm:${m};"
+        },
+    }
+    summary = check(summary, "confirm-seq", seq == 1)
+    let nacked = match client.publish_confirm(1, "ex", "email",
+            amqp_empty_properties(), std.bytes.of_str("job-two")) {
+        .Ok(_) => "",
+        .Err(m) => m.clone(),
+    }
+    summary = check(summary, "confirm-nack-reported",
+        nacked.contains("nack"))
+    let got = match client.get(1, "jobs", false) {
+        .Ok(v) => v,
+        .Err(m) => {
+            let _ = client.close()
+            return "${summary}FAIL:get:${m};"
+        },
+    }
+    summary = check(summary, "get-some", got.is_some())
+    if got.is_some() {
+        let delivery = got ?? AmqpDelivery {
+            channel: 0, consumer_tag: "", delivery_tag: 0,
+            redelivered: false, exchange: "", routing_key: "",
+            properties: amqp_empty_properties(), body: [],
+        }
+        summary = check(summary, "get-body",
+            (std.bytes.to_str(delivery.body) ?? "") == "hello")
+        summary = check(summary, "get-ack",
+            client.ack(1, delivery.delivery_tag) is .Ok(_))
+    }
+    let empty = match client.get(1, "jobs", false) {
+        .Ok(v) => v,
+        .Err(m) => {
+            let _ = client.close()
+            return "${summary}FAIL:get-empty:${m};"
+        },
+    }
+    summary = check(summary, "get-empty", empty.is_none())
+    let purged = match client.purge_queue(1, "jobs") {
+        .Ok(v) => v,
+        .Err(_) => 99,
+    }
+    summary = check(summary, "purge", purged == 0)
+    summary = check(summary, "unbind", client.unbind_queue(1,
+        AmqpQueueBind {
+            queue: "jobs", exchange: "ex", routing_key: "email",
+            no_wait: false, arguments: [],
+        }) is .Ok(_))
+    let deleted = match client.delete_queue(1, "jobs", false, false) {
+        .Ok(v) => v,
+        .Err(_) => 99,
+    }
+    summary = check(summary, "delete-queue", deleted == 0)
+    summary = check(summary, "delete-exchange",
+        client.delete_exchange(1, "ex", false) is .Ok(_))
+    summary = check(summary, "close-channel",
+        client.close_channel(1) is .Ok(_))
+    summary = check(summary, "close", client.close() is .Ok(_))
+    summary
+}
+
+fn amqp_minimal_broker(mut conn: BrokerConn, mode: str) -> str
+        needs { std.sys.Net, std.sys.Clock } {
+    let summary = ""
+    let buffer = Vec.new<u8>()
+    summary = amqp_broker_handshake(mut conn, mut buffer, summary, mode)
+    let _channel_open = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "channel-open-ok", mut conn,
+        amqp_encode_channel_open_ok(1) ?? [])
+    let _channel_close = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "channel-close-ok", mut conn,
+        amqp_encode_channel_close_ok(1) ?? [])
+    let _connection_close = conn_amqp_method(mut conn, mut buffer)
+    summary = conn_send_checked(summary, "connection-close-ok", mut conn,
+        amqp_encode_connection_close_ok() ?? [])
+    summary
+}
+
+fn amqp_minimal_client_script(port: u64, mode: str,
+        tls: Option<TlsConfig>) -> str
+        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    let summary = ""
+    let config = amqp_config("127.0.0.1")
+    config.port = port
+    config.connect_timeout_ms = 5000
+    config.sasl_mechanism = mode.clone()
+    if mode == "SCRAM-SHA-256" {
+        config.username = "alice"
+        config.password = "wonderland"
+    }
+    config.tls = tls.clone()
+    let client = match amqp_connect(config) {
+        .Ok(v) => v,
+        .Err(m) => return "FAIL:connect:${m};",
+    }
+    summary = check(summary, "open-channel",
+        client.open_channel(1) is .Ok(_))
+    summary = check(summary, "close-channel",
+        client.close_channel(1) is .Ok(_))
+    summary = check(summary, "close", client.close() is .Ok(_))
+    summary
+}
+
+fn amqp_broker_accept(listener: std.os.Fd,
+        tls_server: Option<TlsServerConfig>, mode: str,
+        topology: bool) -> str
+        needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let accepted = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return "FAIL:accept;",
+    }
+    let conn = BrokerConn { fd: move accepted }
+    if tls_server.is_some() {
+        let server_config = tls_server.clone() ?? TlsServerConfig {}
+        let state = match tls_server_handshake(conn.fd, server_config,
+                10000) {
+            .Ok(v) => v,
+            .Err(m) => {
+                let BrokerConn { fd, tls: _t, use_tls: _u } = move conn
+                std.sys.Net.close_quiet(move fd)
+                return "FAIL:tls-server:${m};"
+            },
+        }
+        conn.tls = move state
+        conn.use_tls = true
+    }
+    let result = if topology {
+        amqp_topology_broker(mut conn)
+    } else {
+        amqp_minimal_broker(mut conn, mode)
+    }
+    if conn.use_tls {
+        conn.tls.close_notify(conn.fd, 1000)
+    }
+    let BrokerConn { fd, tls: _t2, use_tls: _u2 } = move conn
+    std.sys.Net.close_quiet(move fd)
+    result
+}
+
+fn run_amqp_supported_test(mode: str, topology: bool,
+        tls_server: Option<TlsServerConfig>,
+        tls_client: Option<TlsConfig>) -> str
+        needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let listener = match try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+        .Ok(v) => v,
+        .Err(_) => return "FAIL:listen;",
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(v) => v.to_u64(),
+        .Err(_) => return "FAIL:local-port;",
+    }
+    let summaries = ""
+    scope {
+        let broker = fork {
+            amqp_broker_accept(listener, tls_server.clone(),
+                mode.clone(), topology)
+        }
+        let client_summary = if topology {
+            amqp_topology_client_script(port)
+        } else {
+            amqp_minimal_client_script(port, mode.clone(),
+                tls_client.clone())
+        }
+        let broker_summary = std.tasks.Task.join_ok(move broker)
+        summaries = "client[${client_summary}]broker[${broker_summary}]"
+    }
+    summaries
+}
+
+test "amqp amqplain topology confirm get tx against fake broker" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let summaries = try { with_timeout(std.time.seconds(20)) {
+            run_amqp_supported_test("AMQPLAIN", true, .None, .None)
+        } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-topology;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:confirm-nack-reported;")
+        assert summaries.contains("ok:get-body;")
+        assert summaries.contains("ok:scram-proof;") == false
+    }
+}
+
+test "amqp scram secure handshake against fake broker" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let summaries = try { with_timeout(std.time.seconds(20)) {
+            run_amqp_supported_test("SCRAM-SHA-256", false, .None, .None)
+        } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-scram;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:scram-proof;")
+    }
+}
+
+test "amqp plain over tls against fake broker" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let server_config = TlsServerConfig {
+            cert_chain: [test_ed_cert()],
+            key_ed25519_seed: test_ed_seed(),
+            now_unix: 1800000000,
+        }
+        let client_tls = tls_config("localhost")
+        client_tls.ca_certs = [test_ed_cert()]
+        client_tls.now_unix = 1800000000
+        let summaries = try { with_timeout(std.time.seconds(20)) {
+            run_amqp_supported_test("PLAIN", false,
+                .Some(server_config.clone()), .Some(client_tls.clone()))
+        } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-tls;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:plain-response;")
+    }
+}
+
+test "amqp external mtls against fake broker" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let server_config = TlsServerConfig {
+            cert_chain: [test_ed_cert()],
+            key_ed25519_seed: test_ed_seed(),
+            client_ca_certs: [test_ca_cert()],
+            require_client_cert: true,
+            now_unix: 1800000000,
+        }
+        let client_tls = tls_config("localhost")
+        client_tls.ca_certs = [test_ed_cert()]
+        client_tls.client_cert_chain = [test_client_ed_cert()]
+        client_tls.client_key_ed25519_seed = test_client_ed_seed()
+        client_tls.now_unix = 1800000000
+        let summaries = try { with_timeout(std.time.seconds(20)) {
+            run_amqp_supported_test("EXTERNAL", false,
+                .Some(server_config.clone()), .Some(client_tls.clone()))
+        } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-amqp-mtls;" }
+        assert !summaries.contains("FAIL")
+        assert summaries.contains("ok:external-client-cert;")
+    }
+}
+
+test "tls wrong anchor refused by client" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let server_config = TlsServerConfig {
+            cert_chain: [test_ed_cert()],
+            key_ed25519_seed: test_ed_seed(),
+            now_unix: 1800000000,
+        }
+        // Client trusts the RSA CA; the broker presents the
+        // self-signed Ed25519 certificate, which does not chain.
+        let client_tls = tls_config("localhost")
+        client_tls.ca_certs = [test_ca_cert()]
+        client_tls.now_unix = 1800000000
+        let summaries = try { with_timeout(std.time.seconds(20)) {
+            run_amqp_supported_test("PLAIN", false,
+                .Some(server_config.clone()), .Some(client_tls.clone()))
+        } } catch { std.tasks.Timeout { .. } => "FAIL:deadline-tls-wrong-anchor;" }
+        assert summaries.contains("FAIL:connect:")
+        assert summaries.contains("tls")
+        assert !summaries.contains("deadline")
+    }
+}

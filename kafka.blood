@@ -4,10 +4,10 @@ namespace bloodstack_queue
 // headers, the primitive field encodings, and a full Metadata API
 // version 9 codec (the first flexible version of that API).
 //
-// This file is the codec only: it opens no socket and performs no
-// ApiVersions negotiation, SASL or TLS. The blocking client in
-// client.blood owns the transport and correlation ids; api versions
-// are still the caller's pick, since there is no negotiation yet.
+// This file is the codec only: it opens no socket. ApiVersions,
+// SASL, Produce/Fetch and record batches live in kafka_api.blood;
+// the blocking client in client.blood owns the transport,
+// negotiation, authentication and correlation ids.
 //
 // Wire layout recap (fixed-width integers big-endian):
 //   frame: size:i32 (bytes following) header body
@@ -157,6 +157,9 @@ fn kafka_unframe(data: Vec<u8>, max_size: u64) -> KafkaDecodedResponse fails { s
 }
 
 pub fn kafka_encode_request_frame(header: KafkaRequestHeader, body: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    // Mirror the decoder: api keys and versions are non-negative,
+    // so the encoder never emits a header its own decoder refuses.
+    w_check(header.api_key >= 0 && header.api_version >= 0)?
     let payload = w_i16(header.api_key)?
     payload = w_cat(payload, w_i16(header.api_version)?)
     payload = w_cat(payload, w_i32(header.correlation_id)?)
@@ -385,7 +388,8 @@ fn WireReader.kafka_i32_array(mut r: WireReader) -> Vec<i64> fails { std.Malform
     let count = r.uvarint()?
     w_check(count >= 1)?
     // count is peer-controlled: (count - 1) * 4 overflows u64 for a
-    // huge count and wraps past this check. Divide instead.
+    // huge count, and Blood's default checked arithmetic would trap
+    // (peer-controlled crash), not fail Malformed. Divide instead.
     w_check(count - 1 <= r.remaining() / 4)?
     let out = Vec.new<i64>()
     let i: u64 = 0

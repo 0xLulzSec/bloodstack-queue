@@ -1,0 +1,888 @@
+namespace bloodstack_queue
+
+// Kafka data-plane codecs: ApiVersions v3 negotiation, SASL
+// handshake/authenticate (v1), the v2 record batch format with
+// CRC-32C, Produce v9 and Fetch v12. These are the first flexible
+// (KIP-482) version of each API, so every structure carries compact
+// strings/arrays and a tagged-field section; unknown tagged fields
+// are skipped on decode, which is their purpose.
+//
+// Fail-closed rules mirror the Metadata codec: declared counts are
+// capped against the bytes actually present before any loop runs,
+// strings must be UTF-8, trailing bytes are refused, a record batch
+// with a bad CRC, unknown magic, or a compression codec this
+// package does not implement (anything but none) is refused by
+// name instead of being handed up as records. Produce/Fetch bodies
+// decode in both directions so the fake-broker tests speak the same
+// bytes a real broker does.
+
+pub const KAFKA_API_SASL_HANDSHAKE: i64 = 17
+pub const KAFKA_API_SASL_AUTHENTICATE: i64 = 36
+
+fn kafka_w_i64(v: i64) -> Vec<u8> {
+    let u = if v >= 0 {
+        v.to_u64()
+    } else {
+        18446744073709551615 - (0 - (v + 1)).to_u64()
+    }
+    w_u64(u)
+}
+
+fn kafka_w_i8(v: i64) -> Vec<u8> fails { std.Malformed } {
+    w_check(v >= 0 - 128 && v <= 127)?
+    if v < 0 { w_u8((v + 256).to_u64())? } else { w_u8(v.to_u64())? }
+}
+
+fn WireReader.kafka_i64(mut r: WireReader) -> i64 fails { std.Malformed } {
+    let u = r.u64()?
+    if u < 9223372036854775808 {
+        u.to_i64()
+    } else {
+        0 - (18446744073709551615 - u).to_i64() - 1
+    }
+}
+
+fn WireReader.kafka_i8(mut r: WireReader) -> i64 fails { std.Malformed } {
+    let v = r.u8()?
+    if v >= 128 { v.to_i64() - 256 } else { v.to_i64() }
+}
+
+// Compact array header: returns the element count, or -1 for a null
+// array. The count is capped by the bytes remaining (every element
+// costs at least one byte on the wire) before the caller loops.
+fn WireReader.kafka_compact_count(mut r: WireReader) -> i64 fails { std.Malformed } {
+    let n = r.uvarint()?
+    if n == 0 { return 0 - 1 }
+    w_check(n - 1 <= r.remaining() + 1)?
+    (n - 1).to_i64()
+}
+
+fn kafka_compact_bytes(data: Option<Vec<u8>>) -> Vec<u8> {
+    if data.is_none() { return w_uvarint(0) }
+    let bytes = data ?? Vec.new<u8>()
+    w_cat(w_uvarint(bytes.len() + 1), bytes)
+}
+
+fn WireReader.kafka_compact_bytes(mut r: WireReader) -> Option<Vec<u8>> fails { std.Malformed } {
+    let n = r.uvarint()?
+    if n == 0 { return .None }
+    .Some(r.bytes(n - 1)?)
+}
+
+fn kafka_check_topic(name: str) fails { std.Malformed } {
+    w_check(!name.is_empty() && name.len() <= 249)?
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+        w_check(ok)?
+        i = i + 1
+    }
+    w_check(name != "." && name != "..")?
+}
+
+// ---------- ApiVersions v3 ----------
+
+pub struct KafkaApiVersionRange {
+    pub api_key: i64
+    pub min_version: i64
+    pub max_version: i64
+}
+
+pub struct KafkaApiVersionsResponse {
+    pub error_code: i64
+    pub api_keys: Vec<KafkaApiVersionRange>
+    pub throttle_time_ms: i64
+}
+
+pub fn kafka_encode_api_versions_request_v3_body() -> Vec<u8> {
+    let out = kafka_compact_string("bloodstack-queue")
+    out = w_cat(out, kafka_compact_string("0.5.0"))
+    w_cat(out, w_uvarint(0))
+}
+
+pub fn kafka_decode_api_versions_request_v3_body(body: Vec<u8>) -> Vec<str> fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let name = r.kafka_compact_string()?
+    let version = r.kafka_compact_string()?
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    [name, version]
+}
+
+pub fn kafka_encode_api_versions_response_v3_body(
+        resp: KafkaApiVersionsResponse) -> Vec<u8> fails { std.Malformed } {
+    let out = w_i16(resp.error_code)?
+    out = w_cat(out, w_uvarint(resp.api_keys.len() + 1))
+    for range in resp.api_keys {
+        out = w_cat(out, w_i16(range.api_key)?)
+        out = w_cat(out, w_i16(range.min_version)?)
+        out = w_cat(out, w_i16(range.max_version)?)
+        out = w_cat(out, w_uvarint(0))
+    }
+    out = w_cat(out, w_i32(resp.throttle_time_ms)?)
+    w_cat(out, w_uvarint(0))
+}
+
+pub fn kafka_decode_api_versions_response_v3_body(
+        body: Vec<u8>) -> KafkaApiVersionsResponse fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let error_code = r.i16()?
+    let count = r.kafka_compact_count()?
+    w_check(count >= 0)?
+    let api_keys = Vec.new<KafkaApiVersionRange>()
+    let i: i64 = 0
+    loop {
+        if i >= count { break }
+        let range = KafkaApiVersionRange {
+            api_key: r.i16()?,
+            min_version: r.i16()?,
+            max_version: r.i16()?,
+        }
+        w_check(range.api_key >= 0 && range.min_version >= 0
+            && range.max_version >= range.min_version)?
+        r.kafka_tagged_fields()?
+        api_keys.push(range)
+        i = i + 1
+    }
+    let out = KafkaApiVersionsResponse {
+        error_code: error_code,
+        api_keys: api_keys,
+        throttle_time_ms: r.i32()?,
+    }
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    out
+}
+
+// ---------- SASL handshake / authenticate v1 ----------
+
+pub struct KafkaSaslHandshakeResponse {
+    pub error_code: i64
+    pub mechanisms: Vec<str>
+}
+
+pub fn kafka_encode_sasl_handshake_request_v1_body(mechanism: str) -> Vec<u8> {
+    w_cat(kafka_compact_string(mechanism), w_uvarint(0))
+}
+
+pub fn kafka_decode_sasl_handshake_request_v1_body(body: Vec<u8>) -> str fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let mechanism = r.kafka_compact_string()?
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    mechanism
+}
+
+pub fn kafka_encode_sasl_handshake_response_v1_body(
+        resp: KafkaSaslHandshakeResponse) -> Vec<u8> fails { std.Malformed } {
+    let out = w_i16(resp.error_code)?
+    out = w_cat(out, w_uvarint(resp.mechanisms.len() + 1))
+    for mechanism in resp.mechanisms {
+        out = w_cat(out, kafka_compact_string(mechanism))
+    }
+    w_cat(out, w_uvarint(0))
+}
+
+pub fn kafka_decode_sasl_handshake_response_v1_body(
+        body: Vec<u8>) -> KafkaSaslHandshakeResponse fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let error_code = r.i16()?
+    let count = r.kafka_compact_count()?
+    w_check(count >= 0)?
+    let mechanisms = Vec.new<str>()
+    let i: i64 = 0
+    loop {
+        if i >= count { break }
+        mechanisms.push(r.kafka_compact_string()?)
+        i = i + 1
+    }
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    KafkaSaslHandshakeResponse { error_code: error_code, mechanisms: mechanisms }
+}
+
+pub struct KafkaSaslAuthenticateResponse {
+    pub error_code: i64
+    pub error_message: Option<str>
+    pub auth_bytes: Vec<u8>
+    pub session_lifetime_ms: i64
+}
+
+pub fn kafka_encode_sasl_authenticate_request_v1_body(auth_bytes: Vec<u8>) -> Vec<u8> {
+    w_cat(kafka_compact_bytes(.Some(auth_bytes.clone())), w_uvarint(0))
+}
+
+pub fn kafka_decode_sasl_authenticate_request_v1_body(body: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let auth_bytes = r.kafka_compact_bytes()?
+    w_check(auth_bytes.is_some())?
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    auth_bytes ?? Vec.new<u8>()
+}
+
+pub fn kafka_encode_sasl_authenticate_response_v1_body(
+        resp: KafkaSaslAuthenticateResponse) -> Vec<u8> fails { std.Malformed } {
+    let out = w_i16(resp.error_code)?
+    out = w_cat(out, kafka_compact_nullable_string(resp.error_message))
+    out = w_cat(out, kafka_compact_bytes(.Some(resp.auth_bytes.clone())))
+    out = w_cat(out, kafka_w_i64(resp.session_lifetime_ms))
+    w_cat(out, w_uvarint(0))
+}
+
+pub fn kafka_decode_sasl_authenticate_response_v1_body(
+        body: Vec<u8>) -> KafkaSaslAuthenticateResponse fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let out = KafkaSaslAuthenticateResponse {
+        error_code: r.i16()?,
+        error_message: r.kafka_compact_nullable_string()?,
+        auth_bytes: r.kafka_compact_bytes()? ?? Vec.new<u8>(),
+        session_lifetime_ms: r.kafka_i64()?,
+    }
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    out
+}
+
+// ---------- record batch v2 ----------
+
+pub struct KafkaHeader {
+    pub key: str
+    pub value: Option<Vec<u8>>
+}
+
+pub struct KafkaRecord {
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<KafkaHeader>
+    pub timestamp_delta: i64
+    pub offset_delta: i64
+}
+
+pub fn kafka_record_text(key: Option<str>, value: str) -> KafkaRecord {
+    KafkaRecord {
+        key: if key.is_none() { .None } else { .Some(std.bytes.of_str(key ?? "")) },
+        value: .Some(std.bytes.of_str(value)),
+        headers: [],
+        timestamp_delta: 0,
+        offset_delta: 0,
+    }
+}
+
+pub struct KafkaRecordBatch {
+    pub base_offset: i64
+    pub partition_leader_epoch: i64
+    pub attributes: i64
+    pub last_offset_delta: i64
+    pub base_timestamp: i64
+    pub max_timestamp: i64
+    pub producer_id: i64
+    pub producer_epoch: i64
+    pub base_sequence: i64
+    pub records: Vec<KafkaRecord>
+}
+
+fn kafka_crc32c_bytes(data: Vec<u8>) -> u64 {
+    let crc: u64 = 4294967295
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        crc = crc ^ data[i].to_u64()
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 { break }
+            if crc % 2 == 1 {
+                crc = (crc >> 1) ^ 2197175160
+            } else {
+                crc = crc >> 1
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    crc ^ 4294967295
+}
+
+// One uncompressed v2 batch. Timestamps are the caller's (explicit
+// time, like the queue): base_timestamp_ms is the first record's
+// timestamp and each record's timestamp_delta is added to it.
+pub fn kafka_encode_record_batch(base_timestamp_ms: i64,
+        records: Vec<KafkaRecord>) -> Vec<u8> fails { std.Malformed } {
+    w_check(!records.is_empty() && records.len() <= 1000000)?
+    let body = Vec.new<u8>()
+    let max_delta: i64 = 0
+    let index: u64 = 0
+    for record in records {
+        let rec = Vec.new<u8>()
+        rec = w_cat(rec, kafka_encode_varint(0))
+        rec = w_cat(rec, kafka_encode_varint(record.timestamp_delta))
+        rec = w_cat(rec, kafka_encode_varint(index.to_i64()))
+        if record.key.is_none() {
+            rec = w_cat(rec, kafka_encode_varint(0 - 1))
+        } else {
+            let key = record.key ?? Vec.new<u8>()
+            rec = w_cat(rec, kafka_encode_varint(key.len().to_i64()))
+            rec = w_cat(rec, key)
+        }
+        if record.value.is_none() {
+            rec = w_cat(rec, kafka_encode_varint(0 - 1))
+        } else {
+            let value = record.value ?? Vec.new<u8>()
+            rec = w_cat(rec, kafka_encode_varint(value.len().to_i64()))
+            rec = w_cat(rec, value)
+        }
+        rec = w_cat(rec, kafka_encode_varint(record.headers.len().to_i64()))
+        for header in record.headers {
+            let key_bytes = std.bytes.of_str(header.key)
+            rec = w_cat(rec, kafka_encode_varint(key_bytes.len().to_i64()))
+            rec = w_cat(rec, key_bytes)
+            if header.value.is_none() {
+                rec = w_cat(rec, kafka_encode_varint(0 - 1))
+            } else {
+                let value = header.value ?? Vec.new<u8>()
+                rec = w_cat(rec, kafka_encode_varint(value.len().to_i64()))
+                rec = w_cat(rec, value)
+            }
+        }
+        body = w_cat(body, kafka_encode_varint(rec.len().to_i64()))
+        body = w_cat(body, rec)
+        if record.timestamp_delta > max_delta {
+            max_delta = record.timestamp_delta
+        }
+        index = index + 1
+    }
+    // attributes 0: no compression, create-time timestamps, not
+    // transactional, not a control batch.
+    let tail = w_i16(0)?
+    tail = w_cat(tail, w_i32((records.len() - 1).to_i64())?)
+    tail = w_cat(tail, kafka_w_i64(base_timestamp_ms))
+    tail = w_cat(tail, kafka_w_i64(base_timestamp_ms + max_delta))
+    tail = w_cat(tail, kafka_w_i64(0 - 1))
+    tail = w_cat(tail, w_i16(0 - 1)?)
+    tail = w_cat(tail, w_i32(0 - 1)?)
+    tail = w_cat(tail, w_i32(records.len().to_i64())?)
+    tail = w_cat(tail, body)
+    let crc = kafka_crc32c_bytes(tail)
+    let out = kafka_w_i64(0)
+    out = w_cat(out, w_i32((4 + 1 + 4 + tail.len()).to_i64())?)
+    out = w_cat(out, w_i32(0 - 1)?)
+    out = w_cat(out, w_u8(2)?)
+    out = w_cat(out, w_u32(crc)?)
+    w_cat(out, tail)
+}
+
+fn WireReader.kafka_varint(mut r: WireReader) -> i64 fails { std.Malformed } {
+    let decoded = kafka_decode_varint(r.data.slice(r.pos, r.data.len()))?
+    r.pos = r.pos + decoded.consumed
+    decoded.value
+}
+
+fn WireReader.kafka_varint_bytes(mut r: WireReader) -> Option<Vec<u8>> fails { std.Malformed } {
+    let n = r.kafka_varint()?
+    if n == 0 - 1 { return .None }
+    w_check(n >= 0)?
+    .Some(r.bytes(n.to_u64())?)
+}
+
+// Decode every batch in a records blob. An empty blob is zero
+// batches (a fetch at the log end), never an error.
+pub fn kafka_decode_record_batches(data: Vec<u8>) -> Vec<KafkaRecordBatch> fails { std.Malformed } {
+    let batches = Vec.new<KafkaRecordBatch>()
+    let r = WireReader.new(data)
+    loop {
+        if r.remaining() == 0 { break }
+        let base_offset = r.kafka_i64()?
+        let batch_length = r.i32()?
+        w_check(batch_length >= 49 && batch_length.to_u64() <= r.remaining())?
+        let batch_end = r.pos + batch_length.to_u64()
+        let partition_leader_epoch = r.i32()?
+        let magic = r.u8()?
+        w_check(magic == 2)?
+        let crc = r.u32()?
+        let tail_start = r.pos
+        let attributes = r.i16()?
+        w_check(attributes >= 0)?
+        // Compression bits 0-2: only none (0) is implemented; a
+        // compressed batch is refused, not misread as records.
+        w_check(attributes % 8 == 0)?
+        let last_offset_delta = r.i32()?
+        let base_timestamp = r.kafka_i64()?
+        let max_timestamp = r.kafka_i64()?
+        let producer_id = r.kafka_i64()?
+        let producer_epoch = r.i16()?
+        let base_sequence = r.i32()?
+        let record_count = r.i32()?
+        w_check(record_count >= 0 && record_count <= 1000000)?
+        let records = Vec.new<KafkaRecord>()
+        let i: i64 = 0
+        loop {
+            if i >= record_count { break }
+            let record_length = r.kafka_varint()?
+            w_check(record_length >= 1 && record_length.to_u64() <= batch_end - r.pos)?
+            let record_end = r.pos + record_length.to_u64()
+            let attributes_byte = r.kafka_varint()?
+            w_check(attributes_byte == 0)?
+            let timestamp_delta = r.kafka_varint()?
+            let offset_delta = r.kafka_varint()?
+            let key = r.kafka_varint_bytes()?
+            let value = r.kafka_varint_bytes()?
+            let header_count = r.kafka_varint()?
+            w_check(header_count >= 0 && header_count <= 10000)?
+            let headers = Vec.new<KafkaHeader>()
+            let h: i64 = 0
+            loop {
+                if h >= header_count { break }
+                let header_key = r.kafka_varint_bytes()?
+                w_check(header_key.is_some())?
+                let header_key_text = std.text.from_utf8_slice(
+                    (header_key ?? Vec.new<u8>()).view_of())?
+                let header_value = r.kafka_varint_bytes()?
+                headers.push(KafkaHeader {
+                    key: header_key_text, value: header_value,
+                })
+                h = h + 1
+            }
+            w_check(r.pos == record_end)?
+            records.push(KafkaRecord {
+                key: key,
+                value: value,
+                headers: headers,
+                timestamp_delta: timestamp_delta,
+                offset_delta: offset_delta,
+            })
+            i = i + 1
+        }
+        w_check(r.pos == batch_end)?
+        w_check(kafka_crc32c_bytes(data.slice(tail_start, batch_end)) == crc)?
+        batches.push(KafkaRecordBatch {
+            base_offset: base_offset,
+            partition_leader_epoch: partition_leader_epoch,
+            attributes: attributes,
+            last_offset_delta: last_offset_delta,
+            base_timestamp: base_timestamp,
+            max_timestamp: max_timestamp,
+            producer_id: producer_id,
+            producer_epoch: producer_epoch,
+            base_sequence: base_sequence,
+            records: records,
+        })
+    }
+    batches
+}
+
+// ---------- Produce v9 ----------
+
+pub struct KafkaProducePartition {
+    pub index: i64
+    pub records: Vec<u8>
+}
+
+pub struct KafkaProduceTopic {
+    pub name: str
+    pub partitions: Vec<KafkaProducePartition>
+}
+
+pub struct KafkaProduceRequest {
+    pub acks: i64
+    pub timeout_ms: i64
+    pub topics: Vec<KafkaProduceTopic>
+}
+
+pub struct KafkaProducePartitionResponse {
+    pub index: i64
+    pub error_code: i64
+    pub base_offset: i64
+    pub log_append_time_ms: i64
+    pub log_start_offset: i64
+    pub error_message: Option<str>
+}
+
+pub struct KafkaProduceTopicResponse {
+    pub name: str
+    pub partitions: Vec<KafkaProducePartitionResponse>
+}
+
+pub struct KafkaProduceResponse {
+    pub topics: Vec<KafkaProduceTopicResponse>
+    pub throttle_time_ms: i64
+}
+
+pub fn kafka_encode_produce_request_v9_body(
+        req: KafkaProduceRequest) -> Vec<u8> fails { std.Malformed } {
+    w_check(req.acks == 0 - 1 || req.acks == 0 || req.acks == 1)?
+    w_check(req.timeout_ms >= 0)?
+    w_check(!req.topics.is_empty())?
+    let out = kafka_compact_nullable_string(.None)
+    out = w_cat(out, w_i16(req.acks)?)
+    out = w_cat(out, w_i32(req.timeout_ms)?)
+    out = w_cat(out, w_uvarint(req.topics.len() + 1))
+    for topic in req.topics {
+        kafka_check_topic(topic.name)?
+        w_check(!topic.partitions.is_empty())?
+        out = w_cat(out, kafka_compact_string(topic.name))
+        out = w_cat(out, w_uvarint(topic.partitions.len() + 1))
+        for partition in topic.partitions {
+            w_check(partition.index >= 0)?
+            w_check(!partition.records.is_empty())?
+            out = w_cat(out, w_i32(partition.index)?)
+            out = w_cat(out, kafka_compact_bytes(.Some(partition.records.clone())))
+            out = w_cat(out, w_uvarint(0))
+        }
+        out = w_cat(out, w_uvarint(0))
+    }
+    w_cat(out, w_uvarint(0))
+}
+
+pub fn kafka_decode_produce_request_v9_body(
+        body: Vec<u8>) -> KafkaProduceRequest fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let transactional_id = r.kafka_compact_nullable_string()?
+    w_check(transactional_id.is_none())?
+    let acks = r.i16()?
+    let timeout_ms = r.i32()?
+    let topic_count = r.kafka_compact_count()?
+    w_check(topic_count >= 1)?
+    let topics = Vec.new<KafkaProduceTopic>()
+    let t: i64 = 0
+    loop {
+        if t >= topic_count { break }
+        let name = r.kafka_compact_string()?
+        kafka_check_topic(name)?
+        let partition_count = r.kafka_compact_count()?
+        w_check(partition_count >= 1)?
+        let partitions = Vec.new<KafkaProducePartition>()
+        let p: i64 = 0
+        loop {
+            if p >= partition_count { break }
+            let index = r.i32()?
+            let records = r.kafka_compact_bytes()?
+            w_check(records.is_some())?
+            r.kafka_tagged_fields()?
+            partitions.push(KafkaProducePartition {
+                index: index, records: records ?? Vec.new<u8>(),
+            })
+            p = p + 1
+        }
+        r.kafka_tagged_fields()?
+        topics.push(KafkaProduceTopic { name: name, partitions: partitions })
+        t = t + 1
+    }
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    KafkaProduceRequest { acks: acks, timeout_ms: timeout_ms, topics: topics }
+}
+
+pub fn kafka_encode_produce_response_v9_body(
+        resp: KafkaProduceResponse) -> Vec<u8> fails { std.Malformed } {
+    let out = w_uvarint(resp.topics.len() + 1)
+    for topic in resp.topics {
+        out = w_cat(out, kafka_compact_string(topic.name))
+        out = w_cat(out, w_uvarint(topic.partitions.len() + 1))
+        for partition in topic.partitions {
+            out = w_cat(out, w_i32(partition.index)?)
+            out = w_cat(out, w_i16(partition.error_code)?)
+            out = w_cat(out, kafka_w_i64(partition.base_offset))
+            out = w_cat(out, kafka_w_i64(partition.log_append_time_ms))
+            out = w_cat(out, kafka_w_i64(partition.log_start_offset))
+            out = w_cat(out, w_uvarint(1))
+            out = w_cat(out, kafka_compact_nullable_string(partition.error_message))
+            out = w_cat(out, w_uvarint(0))
+        }
+        out = w_cat(out, w_uvarint(0))
+    }
+    out = w_cat(out, w_i32(resp.throttle_time_ms)?)
+    w_cat(out, w_uvarint(0))
+}
+
+pub fn kafka_decode_produce_response_v9_body(
+        body: Vec<u8>) -> KafkaProduceResponse fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let topic_count = r.kafka_compact_count()?
+    w_check(topic_count >= 0)?
+    let topics = Vec.new<KafkaProduceTopicResponse>()
+    let t: i64 = 0
+    loop {
+        if t >= topic_count { break }
+        let name = r.kafka_compact_string()?
+        let partition_count = r.kafka_compact_count()?
+        w_check(partition_count >= 0)?
+        let partitions = Vec.new<KafkaProducePartitionResponse>()
+        let p: i64 = 0
+        loop {
+            if p >= partition_count { break }
+            let partition = KafkaProducePartitionResponse {
+                index: r.i32()?,
+                error_code: r.i16()?,
+                base_offset: r.kafka_i64()?,
+                log_append_time_ms: r.kafka_i64()?,
+                log_start_offset: r.kafka_i64()?,
+                error_message: .None,
+            }
+            let record_error_count = r.kafka_compact_count()?
+            w_check(record_error_count >= 0)?
+            let e: i64 = 0
+            loop {
+                if e >= record_error_count { break }
+                let _batch_index = r.i32()?
+                let _message = r.kafka_compact_nullable_string()?
+                e = e + 1
+            }
+            partition.error_message = r.kafka_compact_nullable_string()?
+            r.kafka_tagged_fields()?
+            partitions.push(partition)
+            p = p + 1
+        }
+        r.kafka_tagged_fields()?
+        topics.push(KafkaProduceTopicResponse { name: name, partitions: partitions })
+        t = t + 1
+    }
+    let out = KafkaProduceResponse {
+        topics: topics, throttle_time_ms: r.i32()?,
+    }
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    out
+}
+
+// ---------- Fetch v12 ----------
+
+pub struct KafkaFetchPartition {
+    pub index: i64
+    pub fetch_offset: i64
+    pub partition_max_bytes: i64
+}
+
+pub struct KafkaFetchTopic {
+    pub name: str
+    pub partitions: Vec<KafkaFetchPartition>
+}
+
+pub struct KafkaFetchRequest {
+    pub max_wait_ms: i64
+    pub min_bytes: i64
+    pub max_bytes: i64
+    pub isolation_level: i64
+    pub topics: Vec<KafkaFetchTopic>
+}
+
+pub struct KafkaFetchPartitionResponse {
+    pub index: i64
+    pub error_code: i64
+    pub high_watermark: i64
+    pub last_stable_offset: i64
+    pub log_start_offset: i64
+    pub preferred_read_replica: i64
+    pub records: Vec<u8>
+}
+
+pub struct KafkaFetchTopicResponse {
+    pub name: str
+    pub partitions: Vec<KafkaFetchPartitionResponse>
+}
+
+pub struct KafkaFetchResponse {
+    pub throttle_time_ms: i64
+    pub error_code: i64
+    pub session_id: i64
+    pub topics: Vec<KafkaFetchTopicResponse>
+}
+
+pub fn kafka_encode_fetch_request_v12_body(
+        req: KafkaFetchRequest) -> Vec<u8> fails { std.Malformed } {
+    w_check(req.max_wait_ms >= 0 && req.min_bytes >= 0 && req.max_bytes >= 1)?
+    w_check(req.isolation_level == 0 || req.isolation_level == 1)?
+    w_check(!req.topics.is_empty())?
+    // replica_id -1 (consumer), sessionless fetch (session 0,
+    // epoch -1): no incremental session state is kept.
+    let out = w_i32(0 - 1)?
+    out = w_cat(out, w_i32(req.max_wait_ms)?)
+    out = w_cat(out, w_i32(req.min_bytes)?)
+    out = w_cat(out, w_i32(req.max_bytes)?)
+    out = w_cat(out, kafka_w_i8(req.isolation_level)?)
+    out = w_cat(out, w_i32(0)?)
+    out = w_cat(out, w_i32(0 - 1)?)
+    out = w_cat(out, w_uvarint(req.topics.len() + 1))
+    for topic in req.topics {
+        kafka_check_topic(topic.name)?
+        w_check(!topic.partitions.is_empty())?
+        out = w_cat(out, kafka_compact_string(topic.name))
+        out = w_cat(out, w_uvarint(topic.partitions.len() + 1))
+        for partition in topic.partitions {
+            w_check(partition.index >= 0 && partition.fetch_offset >= 0
+                && partition.partition_max_bytes >= 1)?
+            out = w_cat(out, w_i32(partition.index)?)
+            out = w_cat(out, w_i32(0 - 1)?)
+            out = w_cat(out, kafka_w_i64(partition.fetch_offset))
+            out = w_cat(out, w_i32(0 - 1)?)
+            out = w_cat(out, kafka_w_i64(0 - 1))
+            out = w_cat(out, w_i32(partition.partition_max_bytes)?)
+            out = w_cat(out, w_uvarint(0))
+        }
+        out = w_cat(out, w_uvarint(0))
+    }
+    out = w_cat(out, w_uvarint(1))
+    out = w_cat(out, kafka_compact_string(""))
+    w_cat(out, w_uvarint(0))
+}
+
+pub fn kafka_decode_fetch_request_v12_body(
+        body: Vec<u8>) -> KafkaFetchRequest fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let _replica_id = r.i32()?
+    let max_wait_ms = r.i32()?
+    let min_bytes = r.i32()?
+    let max_bytes = r.i32()?
+    let isolation_level = r.kafka_i8()?
+    let _session_id = r.i32()?
+    let _session_epoch = r.i32()?
+    let topic_count = r.kafka_compact_count()?
+    w_check(topic_count >= 1)?
+    let topics = Vec.new<KafkaFetchTopic>()
+    let t: i64 = 0
+    loop {
+        if t >= topic_count { break }
+        let name = r.kafka_compact_string()?
+        kafka_check_topic(name)?
+        let partition_count = r.kafka_compact_count()?
+        w_check(partition_count >= 1)?
+        let partitions = Vec.new<KafkaFetchPartition>()
+        let p: i64 = 0
+        loop {
+            if p >= partition_count { break }
+            let index = r.i32()?
+            let _current_leader_epoch = r.i32()?
+            let fetch_offset = r.kafka_i64()?
+            let _last_fetched_epoch = r.i32()?
+            let _log_start_offset = r.kafka_i64()?
+            let partition_max_bytes = r.i32()?
+            r.kafka_tagged_fields()?
+            partitions.push(KafkaFetchPartition {
+                index: index,
+                fetch_offset: fetch_offset,
+                partition_max_bytes: partition_max_bytes,
+            })
+            p = p + 1
+        }
+        r.kafka_tagged_fields()?
+        topics.push(KafkaFetchTopic { name: name, partitions: partitions })
+        t = t + 1
+    }
+    let forgotten_count = r.kafka_compact_count()?
+    w_check(forgotten_count >= 0)?
+    let f: i64 = 0
+    loop {
+        if f >= forgotten_count { break }
+        let _name = r.kafka_compact_string()?
+        let forgotten_partitions = r.kafka_compact_count()?
+        w_check(forgotten_partitions >= 0)?
+        let p: i64 = 0
+        loop {
+            if p >= forgotten_partitions { break }
+            let _index = r.i32()?
+            p = p + 1
+        }
+        r.kafka_tagged_fields()?
+        f = f + 1
+    }
+    let _rack_id = r.kafka_compact_string()?
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    KafkaFetchRequest {
+        max_wait_ms: max_wait_ms,
+        min_bytes: min_bytes,
+        max_bytes: max_bytes,
+        isolation_level: isolation_level,
+        topics: topics,
+    }
+}
+
+pub fn kafka_encode_fetch_response_v12_body(
+        resp: KafkaFetchResponse) -> Vec<u8> fails { std.Malformed } {
+    let out = w_i32(resp.throttle_time_ms)?
+    out = w_cat(out, w_i16(resp.error_code)?)
+    out = w_cat(out, w_i32(resp.session_id)?)
+    out = w_cat(out, w_uvarint(resp.topics.len() + 1))
+    for topic in resp.topics {
+        out = w_cat(out, kafka_compact_string(topic.name))
+        out = w_cat(out, w_uvarint(topic.partitions.len() + 1))
+        for partition in topic.partitions {
+            out = w_cat(out, w_i32(partition.index)?)
+            out = w_cat(out, w_i16(partition.error_code)?)
+            out = w_cat(out, kafka_w_i64(partition.high_watermark))
+            out = w_cat(out, kafka_w_i64(partition.last_stable_offset))
+            out = w_cat(out, kafka_w_i64(partition.log_start_offset))
+            out = w_cat(out, w_uvarint(0))
+            out = w_cat(out, w_i32(partition.preferred_read_replica)?)
+            out = w_cat(out, kafka_compact_bytes(.Some(partition.records.clone())))
+            out = w_cat(out, w_uvarint(0))
+        }
+        out = w_cat(out, w_uvarint(0))
+    }
+    w_cat(out, w_uvarint(0))
+}
+
+pub fn kafka_decode_fetch_response_v12_body(
+        body: Vec<u8>) -> KafkaFetchResponse fails { std.Malformed } {
+    let r = WireReader.new(body)
+    let throttle_time_ms = r.i32()?
+    let error_code = r.i16()?
+    let session_id = r.i32()?
+    let topic_count = r.kafka_compact_count()?
+    w_check(topic_count >= 0)?
+    let topics = Vec.new<KafkaFetchTopicResponse>()
+    let t: i64 = 0
+    loop {
+        if t >= topic_count { break }
+        let name = r.kafka_compact_string()?
+        let partition_count = r.kafka_compact_count()?
+        w_check(partition_count >= 0)?
+        let partitions = Vec.new<KafkaFetchPartitionResponse>()
+        let p: i64 = 0
+        loop {
+            if p >= partition_count { break }
+            let index = r.i32()?
+            let partition_error = r.i16()?
+            let high_watermark = r.kafka_i64()?
+            let last_stable_offset = r.kafka_i64()?
+            let log_start_offset = r.kafka_i64()?
+            let aborted_count = r.kafka_compact_count()?
+            if aborted_count > 0 {
+                let a: i64 = 0
+                loop {
+                    if a >= aborted_count { break }
+                    let _producer_id = r.kafka_i64()?
+                    let _first_offset = r.kafka_i64()?
+                    r.kafka_tagged_fields()?
+                    a = a + 1
+                }
+            }
+            let preferred_read_replica = r.i32()?
+            let records = r.kafka_compact_bytes()? ?? Vec.new<u8>()
+            r.kafka_tagged_fields()?
+            partitions.push(KafkaFetchPartitionResponse {
+                index: index,
+                error_code: partition_error,
+                high_watermark: high_watermark,
+                last_stable_offset: last_stable_offset,
+                log_start_offset: log_start_offset,
+                preferred_read_replica: preferred_read_replica,
+                records: records,
+            })
+            p = p + 1
+        }
+        r.kafka_tagged_fields()?
+        topics.push(KafkaFetchTopicResponse { name: name, partitions: partitions })
+        t = t + 1
+    }
+    r.kafka_tagged_fields()?
+    r.expect_end()?
+    KafkaFetchResponse {
+        throttle_time_ms: throttle_time_ms,
+        error_code: error_code,
+        session_id: session_id,
+        topics: topics,
+    }
+}

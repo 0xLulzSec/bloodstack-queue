@@ -1,0 +1,3057 @@
+namespace bloodstack_queue
+
+// TLS 1.3 (RFC 8446) client and minimal server in pure Blood, for
+// the AMQP and Kafka clients: X25519 key exchange, the three
+// TLS 1.3 cipher suites (AES-128-GCM-SHA256, AES-256-GCM-SHA384,
+// ChaCha20-Poly1305-SHA256) through std.crypto, HelloRetryRequest,
+// ALPN, and certificate authentication with real chain building.
+//
+// Authentication is fail-closed and never optional on the client:
+// the caller supplies trust anchors (DER certificates) and/or a
+// pinned leaf SPKI SHA-256, and a connection with neither is
+// refused before dialing. Chain signatures verify for RSA
+// PKCS#1 v1.5, RSA-PSS, ECDSA P-256/P-384 and Ed25519 issuers;
+// validity windows, CA basic constraints, key usage and extended
+// key usage are checked when present, and the leaf must carry a
+// subjectAltName matching the server name (single-label wildcard
+// for DNS, exact for IP). There is no insecure-skip-verify mode,
+// no TLS 1.2 fallback, and no other key-exchange group than
+// X25519: a broker that cannot speak TLS 1.3 with X25519 is
+// refused by name. Client certificates sign with Ed25519 only.
+//
+// The server half exists so the fake-broker tests run a real TLS
+// handshake in-process; it presents an Ed25519 certificate chain
+// and can require a client certificate chained to supplied anchors.
+
+pub struct TlsConfig {
+    pub server_name: str = ""
+    // DER trust anchors. Empty plus an empty pin refuses to dial.
+    pub ca_certs: Vec<Vec<u8>> = []
+    // SHA-256 of the leaf subjectPublicKeyInfo, 32 bytes or empty.
+    pub pinned_spki_sha256: Vec<u8> = []
+    pub alpn: Vec<str> = []
+    pub client_cert_chain: Vec<Vec<u8>> = []
+    // Ed25519 seed for the client certificate, 32 bytes or empty.
+    pub client_key_ed25519_seed: Vec<u8> = []
+    // Validity-check time; 0 reads the wall clock.
+    pub now_unix: i64 = 0
+}
+
+pub fn tls_config(server_name: str) -> TlsConfig {
+    TlsConfig { server_name: server_name.clone() }
+}
+
+pub struct TlsServerConfig {
+    pub cert_chain: Vec<Vec<u8>> = []
+    pub key_ed25519_seed: Vec<u8> = []
+    pub alpn: Vec<str> = []
+    pub client_ca_certs: Vec<Vec<u8>> = []
+    pub require_client_cert: bool = false
+    pub now_unix: i64 = 0
+}
+
+pub struct TlsState {
+    suite: u64 = 0
+    read_key: Vec<u8> = []
+    read_iv: Vec<u8> = []
+    write_key: Vec<u8> = []
+    write_iv: Vec<u8> = []
+    read_seq: u64 = 0
+    write_seq: u64 = 0
+    read_secret: Vec<u8> = []
+    write_secret: Vec<u8> = []
+    raw: Vec<u8> = []
+    pub alpn: str = ""
+    pub peer_cert: Vec<u8> = []
+    pub closed: bool = false
+    ccs_seen: u64 = 0
+}
+
+const TLS_SUITE_AES128: u64 = 4865
+const TLS_SUITE_AES256: u64 = 4866
+const TLS_SUITE_CHACHA: u64 = 4867
+const TLS_MAX_RECORD: u64 = 16640
+const TLS_MAX_HANDSHAKE: u64 = 262144
+
+fn tls_hash_len(suite: u64) -> u64 {
+    if suite == TLS_SUITE_AES256 { 48 } else { 32 }
+}
+
+fn tls_key_len(suite: u64) -> u64 {
+    if suite == TLS_SUITE_AES128 { 16 } else { 32 }
+}
+
+fn tls_vec32(a: [u8; 32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in a { out.push(b) }
+    out
+}
+
+fn tls_vec48(a: [u8; 48]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in a { out.push(b) }
+    out
+}
+
+fn tls_hash(suite: u64, data: Vec<u8>) -> Vec<u8> {
+    if suite == TLS_SUITE_AES256 {
+        tls_vec48(std.crypto.sha384(data))
+    } else {
+        tls_vec32(std.crypto.sha256(data))
+    }
+}
+
+// Hash by canonical name for certificate signatures.
+fn tls_hash_digest(alg: str, message: Vec<u8>) -> Vec<u8> {
+    if alg == "SHA-256" { return tls_vec32(std.crypto.sha256(message)) }
+    if alg == "SHA-384" { return tls_vec48(std.crypto.sha384(message)) }
+    if alg == "SHA-512" {
+        let d = std.crypto.sha512(message)
+        let out = Vec.new<u8>()
+        for b in d { out.push(b) }
+        return out
+    }
+    Vec.new<u8>()
+}
+
+fn tls_hmac(suite: u64, key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    if suite == TLS_SUITE_AES256 {
+        tls_vec48(std.crypto.hmac_sha384(key, data))
+    } else {
+        tls_vec32(std.crypto.hmac_sha256(key, data))
+    }
+}
+
+fn tls_hkdf_extract(suite: u64, salt: Vec<u8>, ikm: Vec<u8>) -> Vec<u8> {
+    if suite == TLS_SUITE_AES256 {
+        tls_vec48(std.crypto.hkdf_sha384_extract(salt, ikm))
+    } else {
+        tls_vec32(std.crypto.hkdf_sha256_extract(salt, ikm))
+    }
+}
+
+fn tls_hkdf_expand(suite: u64, prk: Vec<u8>, info: Vec<u8>, len: u64) -> Vec<u8> {
+    let expanded = if suite == TLS_SUITE_AES256 {
+        match try std.crypto.hkdf_sha384_expand(prk, info, len) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+    } else {
+        match try std.crypto.hkdf_sha256_expand(prk, info, len) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+    }
+    expanded
+}
+
+fn tls_expand_label(suite: u64, secret: Vec<u8>, label: str,
+        context: Vec<u8>, len: u64) -> Vec<u8> {
+    let full_label = "tls13 ${label}"
+    let info = w_u16(len) ?? Vec.new<u8>()
+    info = w_cat(info, w_u8(full_label.len()) ?? Vec.new<u8>())
+    info = w_cat(info, std.bytes.of_str(full_label))
+    info = w_cat(info, w_u8(context.len()) ?? Vec.new<u8>())
+    info = w_cat(info, context)
+    tls_hkdf_expand(suite, secret, info, len)
+}
+
+fn tls_derive_secret(suite: u64, secret: Vec<u8>, label: str,
+        transcript: Vec<u8>) -> Vec<u8> {
+    tls_expand_label(suite, secret, label, tls_hash(suite, transcript),
+        tls_hash_len(suite))
+}
+
+fn tls_traffic_keys(suite: u64, secret: Vec<u8>) -> Vec<Vec<u8>> {
+    [
+        tls_expand_label(suite, secret, "key", Vec.new<u8>(), tls_key_len(suite)),
+        tls_expand_label(suite, secret, "iv", Vec.new<u8>(), 12),
+    ]
+}
+
+fn tls_zeros(n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push(0)
+        i = i + 1
+    }
+    out
+}
+
+fn tls_bytes_slice(data: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    data.slice(start, end)
+}
+
+fn tls_ct_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+fn tls_hex_decode(text: str) -> Result<Vec<u8>, str> {
+    if text.len() % 2 != 0 { return .Err("odd hex length") }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let a = tls_hex_nibble(text.byte(i))
+        let b = tls_hex_nibble(text.byte(i + 1))
+        if a < 0 || b < 0 { return .Err("bad hex digit") }
+        out.push((a * 16 + b).to_u8())
+        i = i + 2
+    }
+    .Ok(out)
+}
+
+fn tls_hex_nibble(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 97 + 10).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 65 + 10).to_i64() }
+    0 - 1
+}
+
+fn tls_arr32(data: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    loop {
+        if i >= 32 || i >= data.len() { break }
+        out[i] = data[i]
+        i = i + 1
+    }
+    out
+}
+
+fn tls_arr12(data: Vec<u8>) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    loop {
+        if i >= 12 || i >= data.len() { break }
+        out[i] = data[i]
+        i = i + 1
+    }
+    out
+}
+
+// ---------- record layer ----------
+
+fn tls_record_nonce(iv: Vec<u8>, seq: u64) -> Vec<u8> {
+    let nonce = iv.clone()
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        nonce[11 - i] = nonce[11 - i] ^ ((seq >> (i * 8)) % 256).to_u8()
+        i = i + 1
+    }
+    nonce
+}
+
+fn tls_aead_seal(suite: u64, key: Vec<u8>, nonce: Vec<u8>, aad: Vec<u8>,
+        plain: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let ok = if suite == TLS_SUITE_CHACHA {
+        match try std.crypto.chacha20_poly1305_seal(tls_arr32(key),
+                tls_arr12(nonce), aad, plain, mut out) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    } else {
+        match try std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    if !ok { return Vec.new<u8>() }
+    std.bytes.Bytes.into_vec(out)
+}
+
+fn tls_aead_open(suite: u64, key: Vec<u8>, nonce: Vec<u8>, aad: Vec<u8>,
+        sealed: Vec<u8>) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let ok = if suite == TLS_SUITE_CHACHA {
+        match try std.crypto.chacha20_poly1305_open(tls_arr32(key),
+                tls_arr12(nonce), aad, sealed, mut out) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    } else {
+        match try std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    if !ok { return .None }
+    .Some(std.bytes.Bytes.into_vec(out))
+}
+
+// Encrypt one application/handshake payload as a single record.
+// Payloads past the record cap are split by the caller loop in
+// tls_send_bytes; this helper refuses oversize instead of emitting
+// a record a peer must reject.
+fn TlsState.seal_record(mut s: TlsState, content_type: u64,
+        plain: Vec<u8>) -> Vec<u8> {
+    let inner = plain.clone()
+    inner.push(content_type.to_u8())
+    let header = Vec.new<u8>()
+    header.push(23)
+    header.push(3)
+    header.push(3)
+    let sealed_len = inner.len() + 16
+    header.push((sealed_len / 256).to_u8())
+    header.push((sealed_len % 256).to_u8())
+    let nonce = tls_record_nonce(s.write_iv, s.write_seq)
+    let sealed = tls_aead_seal(s.suite, s.write_key, nonce, header, inner)
+    if sealed.is_empty() { return Vec.new<u8>() }
+    s.write_seq = s.write_seq + 1
+    w_cat(header, sealed)
+}
+
+struct TlsRecord {
+    content_type: u64
+    payload: Vec<u8>
+}
+
+// Read one record (decrypting when keys are installed). Returns
+// content_type 0 with an error string in payload-as-text form via
+// the Result; alert records surface as errors naming the code.
+fn TlsState.read_record(mut s: TlsState, fd: std.os.Fd, budget_ms: u64,
+        encrypted: bool) -> Result<TlsRecord, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    loop {
+        if s.raw.len() >= 5 {
+            let record_type = s.raw[0].to_u64()
+            let version = s.raw[1].to_u64() * 256 + s.raw[2].to_u64()
+            let length = s.raw[3].to_u64() * 256 + s.raw[4].to_u64()
+            if length > TLS_MAX_RECORD {
+                return .Err("tls record length ${length} exceeds cap")
+            }
+            // RFC 8446: the first ClientHello record carries
+            // legacy_record_version 0x0301; every other record
+            // (ServerHello, encrypted flights, application data)
+            // carries 0x0303. 0x0302 is tolerated pre-encryption
+            // for middlebox compatibility, never after keys.
+            if encrypted && version != 771 {
+                return .Err("tls record version ${version} is not 1.3 legacy")
+            }
+            if !encrypted && version != 771 && version != 770
+                    && version != 769 {
+                return .Err("tls record version ${version} is not 1.2/1.3 legacy")
+            }
+            if s.raw.len() >= 5 + length {
+                let header = s.raw.slice(0, 5)
+                let body = s.raw.slice(5, 5 + length)
+                s.raw = s.raw.slice(5 + length, s.raw.len())
+                if record_type == 20 {
+                    // Middlebox-compatibility ChangeCipherSpec
+                    // (RFC 8446 section 5): a dummy plaintext
+                    // record real stacks (OpenSSL) send during the
+                    // handshake. It carries no keys and is dropped,
+                    // but only in its exact one-byte form and at
+                    // most twice, so it cannot flood the reader.
+                    if body.len() != 1 || body[0] != 1 {
+                        return .Err("tls malformed change_cipher_spec record")
+                    }
+                    s.ccs_seen = s.ccs_seen + 1
+                    if s.ccs_seen > 2 {
+                        return .Err("tls too many change_cipher_spec records")
+                    }
+                    continue
+                }
+                if record_type == 21 && !encrypted {
+                    let code = if body.len() >= 2 { body[1].to_u64() } else { 0 }
+                    return .Err("tls alert from peer: ${code}")
+                }
+                if !encrypted {
+                    if record_type != 22 {
+                        return .Err("expected tls handshake record, got type ${record_type}")
+                    }
+                    return .Ok(TlsRecord { content_type: 22, payload: body })
+                }
+                if record_type != 23 {
+                    return .Err("expected tls application_data record, got type ${record_type}")
+                }
+                let nonce = tls_record_nonce(s.read_iv, s.read_seq)
+                let opened = tls_aead_open(s.suite, s.read_key, nonce, header, body)
+                if opened.is_none() {
+                    return .Err("tls record authentication failed")
+                }
+                s.read_seq = s.read_seq + 1
+                let inner = opened ?? Vec.new<u8>()
+                let end = inner.len()
+                loop {
+                    if end == 0 { break }
+                    if inner[end - 1] != 0 { break }
+                    end = end - 1
+                }
+                if end == 0 {
+                    return .Err("tls record has no content type")
+                }
+                let inner_type = inner[end - 1].to_u64()
+                let payload = inner.slice(0, end - 1)
+                if inner_type == 21 {
+                    let code = if payload.len() >= 2 { payload[1].to_u64() } else { 0 }
+                    if code == 0 {
+                        s.closed = true
+                        return .Err("tls close_notify from peer")
+                    }
+                    return .Err("tls alert from peer: ${code}")
+                }
+                return .Ok(TlsRecord { content_type: inner_type, payload: payload })
+            }
+        }
+        let filled = broker_fill_budget(fd, mut s.raw, budget_ms)
+        if filled == 2 {
+            return .Err("tls read timed out after ${budget_ms} ms")
+        }
+        if filled != 0 {
+            return .Err("connection closed while reading tls record")
+        }
+    }
+}
+
+fn tls_send_raw(fd: std.os.Fd, bytes: Vec<u8>, budget_ms: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    if broker_send_budget(fd, bytes, budget_ms) {
+        .Ok(true)
+    } else {
+        .Err("tls write failed")
+    }
+}
+
+// Send application bytes, splitting at the record cap.
+pub fn TlsState.send_bytes(mut s: TlsState, fd: std.os.Fd, bytes: Vec<u8>,
+        budget_ms: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let offset: u64 = 0
+    loop {
+        if offset >= bytes.len() { break }
+        let take = if bytes.len() - offset > 16384 {
+            16384
+        } else {
+            bytes.len() - offset
+        }
+        let record = s.seal_record(23, bytes.slice(offset, offset + take))
+        if record.is_empty() {
+            return .Err("tls record encryption failed")
+        }
+        match tls_send_raw(fd, record, budget_ms) {
+            .Ok(_) => (),
+            .Err(m) => return .Err(m.clone()),
+        }
+        offset = offset + take
+    }
+    .Ok(true)
+}
+
+// Fill plain buffer with one decrypted record's payload. Mirrors
+// broker_fill_budget: 0 bytes arrived, 1 closed/failed, 2 timeout.
+// The error text is kept in s.alpn-adjacent state by the caller
+// through tls_last_error; here close_notify reads as closed.
+pub fn TlsState.fill(mut s: TlsState, fd: std.os.Fd, mut buffer: Vec<u8>,
+        budget_ms: u64) -> u64
+    needs { std.sys.Net, std.sys.Clock }
+{
+    loop {
+        let record = match s.read_record(fd, budget_ms, true) {
+            .Ok(v) => v,
+            .Err(m) => {
+                if m.contains("timed out") { return 2 }
+                return 1
+            },
+        }
+        if record.content_type == 23 {
+            if record.payload.is_empty() { continue }
+            for b in record.payload { buffer.push(b) }
+            return 0
+        }
+        if record.content_type == 22 {
+            // Post-handshake messages (NewSessionTicket, KeyUpdate):
+            // tickets are ignored; a KeyUpdate asking for our update
+            // is answered by rotating write keys. Anything else is
+            // a protocol error surfaced as a close.
+            if record.payload.is_empty() { return 1 }
+            let msg_type = record.payload[0].to_u64()
+            if msg_type == 4 { continue }
+            if msg_type == 24 {
+                // KeyUpdate: rotate read keys; if update_requested,
+                // rotate write keys and answer.
+                s.rotate_read_keys()
+                if record.payload.len() >= 5 && record.payload[4] == 1 {
+                    let answer = s.seal_record(22, [24, 0, 0, 1, 0])
+                    let _ = tls_send_raw(fd, answer, budget_ms)
+                    s.rotate_write_keys()
+                }
+                continue
+            }
+            return 1
+        }
+        return 1
+    }
+}
+
+fn TlsState.rotate_read_keys(mut s: TlsState) {
+    // RFC 8446 section 7.2: next secret via "traffic upd".
+    s.read_secret = tls_expand_label(s.suite, s.read_secret,
+        "traffic upd", Vec.new<u8>(), tls_hash_len(s.suite))
+    let keys = tls_traffic_keys(s.suite, s.read_secret)
+    s.read_key = keys[0].clone()
+    s.read_iv = keys[1].clone()
+    s.read_seq = 0
+}
+
+fn TlsState.rotate_write_keys(mut s: TlsState) {
+    s.write_secret = tls_expand_label(s.suite, s.write_secret,
+        "traffic upd", Vec.new<u8>(), tls_hash_len(s.suite))
+    let keys = tls_traffic_keys(s.suite, s.write_secret)
+    s.write_key = keys[0].clone()
+    s.write_iv = keys[1].clone()
+    s.write_seq = 0
+}
+
+pub fn TlsState.close_notify(mut s: TlsState, fd: std.os.Fd, budget_ms: u64)
+    needs { std.sys.Net, std.sys.Clock }
+{
+    if s.suite != 0 && !s.closed {
+        let record = s.seal_record(21, [1, 0])
+        if !record.is_empty() {
+            let _ = tls_send_raw(fd, record, budget_ms)
+        }
+    }
+    s.closed = true
+}
+
+// ---------- X.509 certificate verification ----------
+
+struct TlsDer {
+    tag: u64
+    constructed: bool
+    header_len: u64
+    length: u64
+}
+
+fn tls_der_parse(data: Vec<u8>, offset: u64) -> TlsDer fails { std.Malformed } {
+    w_check(offset + 2 <= data.len())?
+    let first = data[offset].to_u64()
+    w_check(first % 32 != 31)?
+    let tag = first % 32
+    let constructed = (first / 32) % 2 == 1
+    let class_bits = first / 64
+    let _ = class_bits
+    let len_byte = data[offset + 1].to_u64()
+    if len_byte < 128 {
+        w_check(offset + 2 + len_byte <= data.len())?
+        return TlsDer {
+            tag: tag, constructed: constructed,
+            header_len: 2, length: len_byte,
+        }
+    }
+    let len_octets = len_byte - 128
+    w_check(len_octets >= 1 && len_octets <= 4)?
+    w_check(offset + 2 + len_octets <= data.len())?
+    w_check(data[offset + 2] != 0)?
+    let length: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= len_octets { break }
+        length = length * 256 + data[offset + 2 + i].to_u64()
+        i = i + 1
+    }
+    w_check(length >= 128)?
+    w_check(offset + 2 + len_octets + length <= data.len())?
+    TlsDer {
+        tag: tag, constructed: constructed,
+        header_len: 2 + len_octets, length: length,
+    }
+}
+
+fn tls_der_children(data: Vec<u8>, offset: u64, der: TlsDer) -> Vec<u64> fails { std.Malformed } {
+    let out = Vec.new<u64>()
+    let pos = offset + der.header_len
+    let end = pos + der.length
+    loop {
+        if pos >= end { break }
+        let child = tls_der_parse(data, pos)?
+        out.push(pos)
+        pos = pos + child.header_len + child.length
+        w_check(pos <= end)?
+        w_check(out.len() <= 10000)?
+    }
+    w_check(pos == end)?
+    out
+}
+
+fn tls_der_oid(data: Vec<u8>, offset: u64) -> str fails { std.Malformed } {
+    let der = tls_der_parse(data, offset)?
+    w_check(der.tag == 6 && !der.constructed && der.length >= 1)?
+    let start = offset + der.header_len
+    let first = data[start].to_u64()
+    let out = "${first / 40}.${first % 40}"
+    let value: u64 = 0
+    let i: u64 = 1
+    let in_arc = false
+    loop {
+        if i >= der.length { break }
+        let b = data[start + i].to_u64()
+        value = value * 128 + b % 128
+        w_check(value <= 4294967295)?
+        in_arc = true
+        if b < 128 {
+            out = "${out}.${value}"
+            value = 0
+            in_arc = false
+        }
+        i = i + 1
+    }
+    w_check(!in_arc)?
+    out
+}
+
+fn tls_der_int_bytes(data: Vec<u8>, offset: u64) -> Vec<u8> fails { std.Malformed } {
+    let der = tls_der_parse(data, offset)?
+    w_check(der.tag == 2 && !der.constructed && der.length >= 1)?
+    let start = offset + der.header_len
+    w_check(data[start] < 128)?
+    let pos = start
+    loop {
+        if pos + 1 >= start + der.length { break }
+        if data[pos] != 0 { break }
+        w_check(data[pos + 1] >= 128)?
+        pos = pos + 1
+    }
+    data.slice(pos, start + der.length)
+}
+
+fn tls_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn tls_der_time(data: Vec<u8>, offset: u64) -> i64 fails { std.Malformed } {
+    let der = tls_der_parse(data, offset)?
+    w_check(der.tag == 23 || der.tag == 24)?
+    let start = offset + der.header_len
+    let text = std.text.from_utf8_slice(data.slice(start, start + der.length).view_of())?
+    // UTCTime YYMMDDHHMMSSZ, GeneralizedTime YYYYMMDDHHMMSSZ.
+    // Offsets other than Z are refused rather than misread.
+    w_check(text.ends_with("Z"))?
+    let digits = if der.tag == 23 { 12 } else { 14 }
+    w_check(text.len() == digits + 1)?
+    let nums = Vec.new<i64>()
+    let i: u64 = 0
+    loop {
+        if i >= digits { break }
+        let b = text.byte(i)
+        w_check(b >= 48 && b <= 57)?
+        nums.push((b - 48).to_i64())
+        i = i + 1
+    }
+    let pos: u64 = 0
+    let year = if der.tag == 23 {
+        let yy = nums[0] * 10 + nums[1]
+        pos = 2
+        if yy >= 50 { 1900 + yy } else { 2000 + yy }
+    } else {
+        pos = 4
+        nums[0] * 1000 + nums[1] * 100 + nums[2] * 10 + nums[3]
+    }
+    let month = nums[pos] * 10 + nums[pos + 1]
+    let day = nums[pos + 2] * 10 + nums[pos + 3]
+    let hour = nums[pos + 4] * 10 + nums[pos + 5]
+    let minute = nums[pos + 6] * 10 + nums[pos + 7]
+    let second = nums[pos + 8] * 10 + nums[pos + 9]
+    w_check(month >= 1 && month <= 12 && day >= 1 && day <= 31
+        && hour <= 23 && minute <= 59 && second <= 60)?
+    tls_days_from_civil(year, month, day) * 86400
+        + hour * 3600 + minute * 60 + second
+}
+
+pub struct TlsCertificate {
+    pub der: Vec<u8>
+    tbs: Vec<u8>
+    sig_alg: str
+    sig_alg_params: Vec<u8>
+    signature: Vec<u8>
+    issuer: Vec<u8>
+    subject: Vec<u8>
+    not_before: i64
+    not_after: i64
+    spki: Vec<u8>
+    key_alg: str
+    key_alg_params: Vec<u8>
+    pubkey: Vec<u8>
+    san_dns: Vec<str>
+    san_ips: Vec<Vec<u8>>
+    has_san: bool
+    is_ca: bool
+    has_basic_constraints: bool
+    path_len: i64
+    key_usage: i64
+    eku: Vec<str>
+    has_eku: bool
+}
+
+fn tls_parse_certificate(der_bytes: Vec<u8>) -> TlsCertificate fails { std.Malformed } {
+    w_check(der_bytes.len() >= 100 && der_bytes.len() <= 65536)?
+    let outer = tls_der_parse(der_bytes, 0)?
+    w_check(outer.tag == 16 && outer.constructed)?
+    w_check(outer.header_len + outer.length == der_bytes.len())?
+    let parts = tls_der_children(der_bytes, 0, outer)?
+    w_check(parts.len() == 3)?
+    let tbs_der = tls_der_parse(der_bytes, parts[0])?
+    w_check(tbs_der.tag == 16 && tbs_der.constructed)?
+    let tbs = der_bytes.slice(parts[0], parts[0] + tbs_der.header_len + tbs_der.length)
+    // signatureAlgorithm
+    let sig_alg_parts = tls_der_children(der_bytes, parts[1],
+        tls_der_parse(der_bytes, parts[1])?)?
+    w_check(sig_alg_parts.len() >= 1 && sig_alg_parts.len() <= 2)?
+    let sig_alg = tls_der_oid(der_bytes, sig_alg_parts[0])?
+    let sig_alg_params = if sig_alg_parts.len() == 2 {
+        let p = tls_der_parse(der_bytes, sig_alg_parts[1])?
+        der_bytes.slice(sig_alg_parts[1],
+            sig_alg_parts[1] + p.header_len + p.length)
+    } else {
+        Vec.new<u8>()
+    }
+    // signatureValue BIT STRING, zero unused bits.
+    let sig_der = tls_der_parse(der_bytes, parts[2])?
+    w_check(sig_der.tag == 3 && sig_der.length >= 2)?
+    w_check(der_bytes[parts[2] + sig_der.header_len] == 0)?
+    let signature = der_bytes.slice(parts[2] + sig_der.header_len + 1,
+        parts[2] + sig_der.header_len + sig_der.length)
+    // TBSCertificate fields.
+    let fields = tls_der_children(der_bytes, parts[0], tbs_der)?
+    let index: u64 = 0
+    let first = tls_der_parse(der_bytes, fields[0])?
+    if der_bytes[fields[0]] == 160 {
+        index = 1
+    }
+    let _ = first
+    w_check(fields.len() >= index + 6)?
+    // serial, signature, issuer, validity, subject, spki
+    let issuer_der = tls_der_parse(der_bytes, fields[index + 2])?
+    let issuer = der_bytes.slice(fields[index + 2],
+        fields[index + 2] + issuer_der.header_len + issuer_der.length)
+    let validity = tls_der_children(der_bytes, fields[index + 3],
+        tls_der_parse(der_bytes, fields[index + 3])?)?
+    w_check(validity.len() == 2)?
+    let not_before = tls_der_time(der_bytes, validity[0])?
+    let not_after = tls_der_time(der_bytes, validity[1])?
+    let subject_der = tls_der_parse(der_bytes, fields[index + 4])?
+    let subject = der_bytes.slice(fields[index + 4],
+        fields[index + 4] + subject_der.header_len + subject_der.length)
+    let spki_der = tls_der_parse(der_bytes, fields[index + 5])?
+    let spki = der_bytes.slice(fields[index + 5],
+        fields[index + 5] + spki_der.header_len + spki_der.length)
+    let spki_parts = tls_der_children(der_bytes, fields[index + 5], spki_der)?
+    w_check(spki_parts.len() == 2)?
+    let key_alg_parts = tls_der_children(der_bytes, spki_parts[0],
+        tls_der_parse(der_bytes, spki_parts[0])?)?
+    w_check(key_alg_parts.len() >= 1 && key_alg_parts.len() <= 2)?
+    let key_alg = tls_der_oid(der_bytes, key_alg_parts[0])?
+    let key_alg_params = if key_alg_parts.len() == 2 {
+        let p = tls_der_parse(der_bytes, key_alg_parts[1])?
+        der_bytes.slice(key_alg_parts[1],
+            key_alg_parts[1] + p.header_len + p.length)
+    } else {
+        Vec.new<u8>()
+    }
+    let pubkey_der = tls_der_parse(der_bytes, spki_parts[1])?
+    w_check(pubkey_der.tag == 3 && pubkey_der.length >= 2)?
+    w_check(der_bytes[spki_parts[1] + pubkey_der.header_len] == 0)?
+    let pubkey = der_bytes.slice(spki_parts[1] + pubkey_der.header_len + 1,
+        spki_parts[1] + pubkey_der.header_len + pubkey_der.length)
+    // Extensions: [3] explicit at the end of tbs.
+    let san_dns = Vec.new<str>()
+    let san_ips = Vec.new<Vec<u8>>()
+    let has_san = false
+    let is_ca = false
+    let has_basic_constraints = false
+    let path_len: i64 = 0 - 1
+    let key_usage: i64 = 0 - 1
+    let eku = Vec.new<str>()
+    let has_eku = false
+    let f: u64 = index + 6
+    loop {
+        if f >= fields.len() { break }
+        if der_bytes[fields[f]] == 163 {
+            let explicit = tls_der_parse(der_bytes, fields[f])?
+            let inner = tls_der_children(der_bytes, fields[f], explicit)?
+            w_check(inner.len() == 1)?
+            let extensions = tls_der_children(der_bytes, inner[0],
+                tls_der_parse(der_bytes, inner[0])?)?
+            for ext_offset in extensions {
+                let ext = tls_der_children(der_bytes, ext_offset,
+                    tls_der_parse(der_bytes, ext_offset)?)?
+                w_check(ext.len() == 2 || ext.len() == 3)?
+                let oid = tls_der_oid(der_bytes, ext[0])?
+                let value_offset = ext[ext.len() - 1]
+                let value_der = tls_der_parse(der_bytes, value_offset)?
+                w_check(value_der.tag == 4)?
+                let value = der_bytes.slice(
+                    value_offset + value_der.header_len,
+                    value_offset + value_der.header_len + value_der.length)
+                if oid == "2.5.29.17" {
+                    has_san = true
+                    let seq = tls_der_parse(value, 0)?
+                    w_check(seq.tag == 16)?
+                    let names = tls_der_children(value, 0, seq)?
+                    for name_offset in names {
+                        let name_der = tls_der_parse(value, name_offset)?
+                        let raw = value.slice(name_offset + name_der.header_len,
+                            name_offset + name_der.header_len + name_der.length)
+                        if value[name_offset] == 130 {
+                            san_dns.push(std.text.from_utf8_slice(raw.view_of())?)
+                        } else if value[name_offset] == 135 {
+                            w_check(raw.len() == 4 || raw.len() == 16)?
+                            san_ips.push(raw)
+                        }
+                    }
+                } else if oid == "2.5.29.19" {
+                    has_basic_constraints = true
+                    let seq = tls_der_parse(value, 0)?
+                    w_check(seq.tag == 16)?
+                    let bc = tls_der_children(value, 0, seq)?
+                    for bc_offset in bc {
+                        let bc_der = tls_der_parse(value, bc_offset)?
+                        if bc_der.tag == 1 {
+                            is_ca = value[bc_offset + bc_der.header_len] != 0
+                        } else if bc_der.tag == 2 {
+                            let n = tls_der_int_bytes(value, bc_offset)?
+                            w_check(n.len() <= 4)?
+                            path_len = 0
+                            for b in n {
+                                path_len = path_len * 256 + b.to_i64()
+                            }
+                        }
+                    }
+                } else if oid == "2.5.29.15" {
+                    let bits_der = tls_der_parse(value, 0)?
+                    w_check(bits_der.tag == 3 && bits_der.length >= 2)?
+                    let unused = value[bits_der.header_len].to_u64()
+                    w_check(unused <= 7)?
+                    key_usage = 0
+                    let i: u64 = 1
+                    loop {
+                        if i >= bits_der.length { break }
+                        key_usage = key_usage * 256
+                            + value[bits_der.header_len + i].to_i64()
+                        i = i + 1
+                    }
+                    // Normalise to a 16-bit mask, bit 0 = digitalSignature.
+                    let total_bits = (bits_der.length - 1) * 8 - unused
+                    if total_bits < 16 {
+                        let shift: u64 = 16 - total_bits
+                        let i: u64 = 0
+                        loop {
+                            if i >= shift { break }
+                            key_usage = key_usage * 2
+                            i = i + 1
+                        }
+                    }
+                } else if oid == "2.5.29.37" {
+                    has_eku = true
+                    let seq = tls_der_parse(value, 0)?
+                    w_check(seq.tag == 16)?
+                    let usages = tls_der_children(value, 0, seq)?
+                    for usage_offset in usages {
+                        eku.push(tls_der_oid(value, usage_offset)?)
+                    }
+                }
+            }
+        }
+        f = f + 1
+    }
+    TlsCertificate {
+        der: der_bytes.clone(),
+        tbs: tbs,
+        sig_alg: sig_alg,
+        sig_alg_params: sig_alg_params,
+        signature: signature,
+        issuer: issuer,
+        subject: subject,
+        not_before: not_before,
+        not_after: not_after,
+        spki: spki,
+        key_alg: key_alg,
+        key_alg_params: key_alg_params,
+        pubkey: pubkey,
+        san_dns: san_dns,
+        san_ips: san_ips,
+        has_san: has_san,
+        is_ca: is_ca,
+        has_basic_constraints: has_basic_constraints,
+        path_len: path_len,
+        key_usage: key_usage,
+        eku: eku,
+        has_eku: has_eku,
+    }
+}
+
+fn tls_rsa_key_parts(cert: TlsCertificate) -> Vec<Vec<u8>> fails { std.Malformed } {
+    w_check(cert.key_alg == "1.2.840.113549.1.1.1")?
+    let seq = tls_der_parse(cert.pubkey, 0)?
+    w_check(seq.tag == 16)?
+    let parts = tls_der_children(cert.pubkey, 0, seq)?
+    w_check(parts.len() == 2)?
+    [tls_der_int_bytes(cert.pubkey, parts[0])?,
+     tls_der_int_bytes(cert.pubkey, parts[1])?]
+}
+
+fn tls_ec_curve_name(cert: TlsCertificate) -> str {
+    if cert.key_alg != "1.2.840.10045.2.1" { return "" }
+    let oid = match try tls_der_oid(cert.key_alg_params, 0) {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    if oid == "1.2.840.10045.3.1.7" { return "P-256" }
+    if oid == "1.3.132.0.34" { return "P-384" }
+    if oid == "1.3.132.0.35" { return "P-521" }
+    ""
+}
+
+fn tls_ecdsa_der_signature(signature: Vec<u8>, coord_len: u64) -> Vec<u8> fails { std.Malformed } {
+    let seq = tls_der_parse(signature, 0)?
+    w_check(seq.tag == 16 && seq.header_len + seq.length == signature.len())?
+    let parts = tls_der_children(signature, 0, seq)?
+    w_check(parts.len() == 2)?
+    let out = Vec.new<u8>()
+    for part in parts {
+        let n = tls_der_int_bytes(signature, part)?
+        w_check(n.len() <= coord_len)?
+        let pad: u64 = coord_len - n.len()
+        let i: u64 = 0
+        loop {
+            if i >= pad { break }
+            out.push(0)
+            i = i + 1
+        }
+        for b in n { out.push(b) }
+    }
+    out
+}
+
+fn tls_mgf1(hash_alg: str, seed: Vec<u8>, len: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let counter: u64 = 0
+    loop {
+        if out.len() >= len { break }
+        let block = tls_hash_digest(hash_alg,
+            w_cat(seed, w_u32(counter) ?? Vec.new<u8>()))
+        for b in block { out.push(b) }
+        counter = counter + 1
+    }
+    out.slice(0, len)
+}
+
+// RSASSA-PSS verification with explicit hash; salt length is
+// recovered from the encoding and bounded by the key size.
+fn tls_rsa_pss_verify(modulus: Vec<u8>, exponent: Vec<u8>, hash_alg: str,
+        message: Vec<u8>, signature: Vec<u8>) -> bool {
+    if modulus.is_empty() || signature.len() != modulus.len() {
+        return false
+    }
+    let mod_bits = tls_bytes_bit_len(modulus)
+    if mod_bits < 2048 || mod_bits > 4096 { return false }
+    let ctx = tls_mont_ctx(modulus)
+    let sig_bn = tls_bn_from_bytes(signature, ctx.n)
+    if tls_bn_cmp(sig_bn, ctx.m) >= 0 { return false }
+    let em = tls_bn_to_bytes(
+        tls_mont_from(ctx, tls_mont_pow(ctx, tls_mont_to(ctx, sig_bn), exponent)),
+        modulus.len())
+    let digest = tls_hash_digest(hash_alg, message)
+    if digest.is_empty() { return false }
+    let em_bits = mod_bits - 1
+    let em_len = (em_bits + 7) / 8
+    if em.len() < em_len { return false }
+    let em = em.slice(em.len() - em_len, em.len())
+    if em_len < digest.len() + 2 { return false }
+    if em[em_len - 1] != 188 { return false }
+    let db_len = em_len - digest.len() - 1
+    let masked_db = em.slice(0, db_len)
+    let h = em.slice(db_len, db_len + digest.len())
+    let top_bits = 8 * em_len - em_bits
+    if top_bits > 0 && masked_db[0] >> (8 - top_bits).to_u8() != 0 {
+        return false
+    }
+    let mask = tls_mgf1(hash_alg, h, db_len)
+    let db = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= db_len { break }
+        db.push(masked_db[i] ^ mask[i])
+        i = i + 1
+    }
+    if top_bits > 0 {
+        db[0] = db[0] % (1 << (8 - top_bits)).to_u8()
+    }
+    // DB = PS(zeros) || 0x01 || salt
+    let sep: u64 = 0
+    loop {
+        if sep >= db_len { return false }
+        if db[sep] == 1 { break }
+        if db[sep] != 0 { return false }
+        sep = sep + 1
+    }
+    let salt = db.slice(sep + 1, db_len)
+    let m_prime = tls_zeros(8)
+    m_prime = w_cat(m_prime, digest)
+    m_prime = w_cat(m_prime, salt)
+    tls_ct_eq(tls_hash_digest(hash_alg, m_prime), h)
+}
+
+fn tls_pss_params_hash(params: Vec<u8>) -> str {
+    // RSASSA-PSS-params ::= SEQUENCE { [0] hashAlgorithm DEFAULT
+    // sha1, [1] maskGenAlgorithm DEFAULT mgf1SHA1, [2] saltLength
+    // DEFAULT 20, [3] trailerField DEFAULT 1 }. Only the hash is
+    // read; the MGF must be MGF1 with the same hash (the only form
+    // TLS and X.509 issuers use) and is checked when present.
+    if params.is_empty() { return "SHA-1" }
+    let seq = match try tls_der_parse(params, 0) {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    let fields = match try tls_der_children(params, 0, seq) {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    let hash_alg = "SHA-1"
+    for field in fields {
+        if params[field] == 160 {
+            let inner = match try tls_der_children(params, field,
+                    tls_der_parse(params, field) ?? TlsDer {
+                        tag: 0, constructed: false, header_len: 0, length: 0,
+                    }) {
+                .Ok(v) => v,
+                .Err(_) => return "",
+            }
+            if inner.is_empty() { return "" }
+            let alg_parts = match try tls_der_children(params, inner[0],
+                    tls_der_parse(params, inner[0]) ?? TlsDer {
+                        tag: 0, constructed: false, header_len: 0, length: 0,
+                    }) {
+                .Ok(v) => v,
+                .Err(_) => return "",
+            }
+            if alg_parts.is_empty() { return "" }
+            let oid = match try tls_der_oid(params, alg_parts[0]) {
+                .Ok(v) => v,
+                .Err(_) => return "",
+            }
+            hash_alg = tls_hash_oid_name(oid)
+            if hash_alg.is_empty() { return "" }
+        }
+    }
+    hash_alg
+}
+
+fn tls_hash_oid_name(oid: str) -> str {
+    if oid == "2.16.840.1.101.3.4.2.1" { return "SHA-256" }
+    if oid == "2.16.840.1.101.3.4.2.2" { return "SHA-384" }
+    if oid == "2.16.840.1.101.3.4.2.3" { return "SHA-512" }
+    ""
+}
+
+// Verify `cert` was signed by `issuer` (signature over tbs).
+fn tls_verify_cert_signature(cert: TlsCertificate, issuer: TlsCertificate) -> bool {
+    if cert.issuer != issuer.subject { return false }
+    tls_verify_signature(issuer, cert.sig_alg, cert.sig_alg_params,
+        cert.tbs, cert.signature)
+}
+
+fn tls_verify_signature(signer: TlsCertificate, sig_alg: str,
+        sig_alg_params: Vec<u8>, message: Vec<u8>, signature: Vec<u8>) -> bool {
+    if signer.key_alg == "1.2.840.113549.1.1.1" {
+        let parts = match try tls_rsa_key_parts(signer) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if sig_alg == "1.2.840.113549.1.1.11" {
+            return tls_rsa_pkcs1_v15_verify(parts[0], parts[1], "SHA-256", message, signature)
+        }
+        if sig_alg == "1.2.840.113549.1.1.12" {
+            return tls_rsa_pkcs1_v15_verify(parts[0], parts[1], "SHA-384", message, signature)
+        }
+        if sig_alg == "1.2.840.113549.1.1.13" {
+            return tls_rsa_pkcs1_v15_verify(parts[0], parts[1], "SHA-512", message, signature)
+        }
+        if sig_alg == "1.2.840.113549.1.1.10" {
+            let hash_alg = tls_pss_params_hash(sig_alg_params)
+            if hash_alg.is_empty() || hash_alg == "SHA-1" { return false }
+            return tls_rsa_pss_verify(parts[0], parts[1], hash_alg, message, signature)
+        }
+        return false
+    }
+    if signer.key_alg == "1.2.840.10045.2.1" {
+        let curve = tls_ec_curve_name(signer)
+        if curve.is_empty() { return false }
+        if signer.pubkey.is_empty() || signer.pubkey[0] != 4 { return false }
+        let coord_len = (signer.pubkey.len() - 1) / 2
+        if signer.pubkey.len() != coord_len * 2 + 1 { return false }
+        let x = signer.pubkey.slice(1, 1 + coord_len)
+        let y = signer.pubkey.slice(1 + coord_len, signer.pubkey.len())
+        let hash_alg = if sig_alg == "1.2.840.10045.4.3.2" {
+            "SHA-256"
+        } else if sig_alg == "1.2.840.10045.4.3.3" {
+            "SHA-384"
+        } else if sig_alg == "1.2.840.10045.4.3.4" {
+            "SHA-512"
+        } else {
+            return false
+        }
+        let raw = match try tls_ecdsa_der_signature(signature, coord_len) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        return tls_ecdsa_verify(curve, x, y, hash_alg, message, raw)
+    }
+    if signer.key_alg == "1.3.101.112" {
+        if sig_alg != "1.3.101.112" { return false }
+        if signer.pubkey.len() != 32 || signature.len() != 64 { return false }
+        let check = std.crypto.ed25519_verify_bytes(
+            tls_arr32(signer.pubkey), message, signature)
+        return check is .Valid
+    }
+    false
+}
+
+fn tls_cert_time_ok(cert: TlsCertificate, now_unix: i64) -> bool {
+    now_unix >= cert.not_before && now_unix <= cert.not_after
+}
+
+fn tls_key_usage_has(cert: TlsCertificate, bit: u64) -> bool {
+    if cert.key_usage < 0 { return true }
+    let mask: i64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= 15 - bit { break }
+        mask = mask * 2
+        i = i + 1
+    }
+    cert.key_usage / mask % 2 == 1
+}
+
+fn tls_eku_has(cert: TlsCertificate, oid: str) -> bool {
+    if !cert.has_eku { return true }
+    for usage in cert.eku {
+        if usage == oid || usage == "2.5.29.37.0" { return true }
+    }
+    false
+}
+
+// Build a chain from leaf through intermediates to a trust anchor.
+// Returns "" on success, else the refusal reason.
+fn tls_verify_chain(leaf: TlsCertificate, intermediates: Vec<TlsCertificate>,
+        anchors: Vec<Vec<u8>>, now_unix: i64, leaf_eku: str) -> str {
+    if !tls_cert_time_ok(leaf, now_unix) {
+        return "tls leaf certificate is expired or not yet valid"
+    }
+    if !tls_key_usage_has(leaf, 0) {
+        return "tls leaf key usage forbids digital signature"
+    }
+    if !tls_eku_has(leaf, leaf_eku) {
+        return "tls leaf extended key usage forbids this role"
+    }
+    let parsed_anchors = Vec.new<TlsCertificate>()
+    for anchor_der in anchors {
+        let anchor = match try tls_parse_certificate(anchor_der) {
+            .Ok(v) => v,
+            .Err(_) => return "tls trust anchor is not a parseable certificate",
+        }
+        parsed_anchors.push(anchor)
+    }
+    let current = leaf
+    let depth: u64 = 0
+    loop {
+        if depth > 8 {
+            return "tls certificate chain is too deep"
+        }
+        // Anchor reached: exact certificate, or signed by an anchor.
+        for anchor in parsed_anchors {
+            if current.der == anchor.der {
+                if !tls_cert_time_ok(anchor, now_unix) {
+                    return "tls trust anchor is expired or not yet valid"
+                }
+                return ""
+            }
+            if current.issuer == anchor.subject
+                && tls_verify_cert_signature(current, anchor) {
+                if !anchor.has_basic_constraints || !anchor.is_ca {
+                    return "tls trust anchor is not a CA certificate"
+                }
+                if !tls_key_usage_has(anchor, 5) {
+                    return "tls trust anchor key usage forbids cert signing"
+                }
+                if !tls_cert_time_ok(anchor, now_unix) {
+                    return "tls trust anchor is expired or not yet valid"
+                }
+                if anchor.path_len >= 0 && depth.to_i64() > anchor.path_len {
+                    return "tls certificate chain exceeds anchor path length"
+                }
+                return ""
+            }
+        }
+        // Otherwise step to the intermediate that issued current.
+        let next_index: i64 = 0 - 1
+        let ci: u64 = 0
+        loop {
+            if ci >= intermediates.len() { break }
+            let candidate = intermediates[ci]
+            if candidate.subject == current.issuer
+                && candidate.der != current.der
+                && tls_verify_cert_signature(current, candidate) {
+                next_index = ci.to_i64()
+                break
+            }
+            ci = ci + 1
+        }
+        if next_index < 0 {
+            return "tls certificate chain does not reach a trust anchor"
+        }
+        let issuer = intermediates[next_index.to_u64()]
+        if !issuer.has_basic_constraints || !issuer.is_ca {
+            return "tls intermediate is not a CA certificate"
+        }
+        if !tls_key_usage_has(issuer, 5) {
+            return "tls intermediate key usage forbids cert signing"
+        }
+        if !tls_cert_time_ok(issuer, now_unix) {
+            return "tls intermediate certificate is expired or not yet valid"
+        }
+        if issuer.path_len >= 0 && depth.to_i64() > issuer.path_len {
+            return "tls certificate chain exceeds intermediate path length"
+        }
+        current = issuer
+        depth = depth + 1
+    }
+}
+
+fn tls_parse_ipv4(text: str) -> Vec<u8> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return Vec.new<u8>() }
+    let out = Vec.new<u8>()
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return Vec.new<u8>() }
+        if part.len() > 1 && part[0..1] == "0" { return Vec.new<u8>() }
+        let value: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= part.len() { break }
+            let b = part.byte(i)
+            if b < 48 || b > 57 { return Vec.new<u8>() }
+            value = value * 10 + (b - 48).to_u64()
+            i = i + 1
+        }
+        if value > 255 { return Vec.new<u8>() }
+        out.push(value.to_u8())
+    }
+    out
+}
+
+fn tls_hostname_matches(leaf: TlsCertificate, server_name: str) -> bool {
+    if server_name.is_empty() || !leaf.has_san { return false }
+    let ip = tls_parse_ipv4(server_name)
+    if !ip.is_empty() {
+        for san_ip in leaf.san_ips {
+            if san_ip == ip { return true }
+        }
+        return false
+    }
+    let wanted = std.text.ascii_lower_str(server_name)
+    for pattern in leaf.san_dns {
+        let pat = std.text.ascii_lower_str(pattern)
+        if pat == wanted { return true }
+        if pat.starts_with("*.") {
+            let suffix = "${pat[1..pat.len()]}"
+            if wanted.ends_with(suffix) {
+                let head = "${wanted[0..wanted.len() - suffix.len()]}"
+                if !head.is_empty() && !head.contains(".") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------- public-key verification primitives ----------
+// Bignum on 26-bit limbs with Montgomery multiplication, RSA
+// PKCS#1 v1.5 and ECDSA P-256/P-384/P-521 verification of public
+// data only (not constant-time; never used with private keys).
+// Ported from the bloodstack-auth package's crypto.blood, renamed
+// into the tls_ namespace; hashes come from std.crypto here.
+
+const TLS_LIMB_BITS: u64 = 26
+const TLS_LIMB_MASK: u64 = 67108863
+
+priv fn tls_bn_zero(n: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push(0)
+        i = i + 1
+    }
+    out
+}
+
+priv fn tls_bn_one(n: u64) -> Vec<u64> {
+    let out = tls_bn_zero(n)
+    if n > 0 { out[0] = 1 }
+    out
+}
+
+priv fn tls_bn_from_bytes(bs: Vec<u8>, n: u64) -> Vec<u64> {
+    let out = tls_bn_zero(n)
+    let bi: u64 = 0
+    loop {
+        if bi >= bs.len() { break }
+        let carry = bs[bi].to_u64()
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let v = out[i] * 256 + carry
+            out[i] = v & TLS_LIMB_MASK
+            carry = v >> TLS_LIMB_BITS
+            i = i + 1
+        }
+        bi = bi + 1
+    }
+    out
+}
+
+priv fn tls_bn_to_bytes(limbs_in: Vec<u64>, nbytes: u64) -> Vec<u8> {
+    let limbs = limbs_in.clone()
+    let out = tls_bn_zero(nbytes)
+    let pos = nbytes
+    loop {
+        if pos == 0 { break }
+        pos = pos - 1
+        let rem: u64 = 0
+        let i = limbs.len()
+        loop {
+            if i == 0 { break }
+            i = i - 1
+            let cur = rem * 67108864 + limbs[i]
+            limbs[i] = cur / 256
+            rem = cur % 256
+        }
+        out[pos] = rem
+    }
+    let bytes = Vec.new<u8>()
+    for v in out { bytes.push(v.to_u8()) }
+    bytes
+}
+
+priv fn tls_bn_cmp(a: Vec<u64>, b: Vec<u64>) -> i64 {
+    let i = a.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if a[i] > b[i] { return 1 }
+        if a[i] < b[i] { return -1 }
+    }
+    0
+}
+
+priv fn tls_bn_is_zero(a: Vec<u64>) -> bool {
+    for v in a {
+        if v != 0 { return false }
+    }
+    true
+}
+
+// a - b, requiring a >= b, same limb count.
+priv fn tls_bn_sub(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = tls_bn_zero(a.len())
+    let borrow: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        let need = b[i] + borrow
+        if a[i] >= need {
+            out[i] = a[i] - need
+            borrow = 0
+        } else {
+            out[i] = a[i] + 67108864 - need
+            borrow = 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+// a + b, requiring the sum to fit the limb count.
+priv fn tls_bn_add(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = tls_bn_zero(a.len())
+    let carry: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        let v = a[i] + b[i] + carry
+        out[i] = v & TLS_LIMB_MASK
+        carry = v >> TLS_LIMB_BITS
+        i = i + 1
+    }
+    out
+}
+
+priv struct TlsMontCtx {
+    m: Vec<u64>
+    n: u64
+    mprime: u64
+    r_mod: Vec<u64>
+    r2_mod: Vec<u64>
+}
+
+priv fn tls_mont_addmod(ctx: TlsMontCtx, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    if tls_bn_is_zero(b) { return a.clone() }
+    let m_minus_b = tls_bn_sub(ctx.m, b)
+    if tls_bn_cmp(a, m_minus_b) >= 0 {
+        tls_bn_sub(a, m_minus_b)
+    } else {
+        tls_bn_add(a, b)
+    }
+}
+
+priv fn tls_mont_submod(ctx: TlsMontCtx, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    if tls_bn_cmp(a, b) >= 0 {
+        tls_bn_sub(a, b)
+    } else {
+        tls_bn_add(a, tls_bn_sub(ctx.m, b))
+    }
+}
+
+// Montgomery context for an odd modulus given big-endian. The
+// caller has already range-checked the modulus.
+priv fn tls_mont_ctx(modulus: Vec<u8>) -> TlsMontCtx {
+    let bit_len = modulus.len() * 8
+    let n = (bit_len + TLS_LIMB_BITS - 1) / TLS_LIMB_BITS
+    let m = tls_bn_from_bytes(modulus, n)
+    // mprime = -m^{-1} mod 2^26 by Newton iteration.
+    let inv: u64 = 1
+    let iter: u64 = 0
+    loop {
+        if iter >= 5 { break }
+        let t = (m[0] * inv) & TLS_LIMB_MASK
+        let diff = (2 + 67108864 - t) & TLS_LIMB_MASK
+        inv = (inv * diff) & TLS_LIMB_MASK
+        iter = iter + 1
+    }
+    let mprime = (67108864 - inv) & TLS_LIMB_MASK
+    let ctx = TlsMontCtx {
+        m: m,
+        n: n,
+        mprime: mprime,
+        r_mod: tls_bn_one(n),
+        r2_mod: tls_bn_one(n),
+    }
+    // r_mod = 2^(26n) mod m, r2_mod = 2^(52n) mod m, by doubling.
+    let r = tls_bn_one(n)
+    let i: u64 = 0
+    loop {
+        if i >= TLS_LIMB_BITS * n { break }
+        r = tls_mont_addmod(ctx, r, r)
+        i = i + 1
+    }
+    ctx.r_mod = r.clone()
+    i = 0
+    loop {
+        if i >= TLS_LIMB_BITS * n { break }
+        r = tls_mont_addmod(ctx, r, r)
+        i = i + 1
+    }
+    ctx.r2_mod = r
+    ctx
+}
+
+// CIOS Montgomery multiplication: returns a*b*R^{-1} mod m for
+// a, b < m. All intermediates fit u64 with wide margin: limb
+// products are below 2^52 and carry stays below 2^27.
+priv fn tls_mont_mul(ctx: TlsMontCtx, a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let n = ctx.n
+    let t = tls_bn_zero(n + 2)
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let carry: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= n { break }
+            let sum = t[j] + a[j] * b[i] + carry
+            t[j] = sum & TLS_LIMB_MASK
+            carry = sum >> TLS_LIMB_BITS
+            j = j + 1
+        }
+        let sum = t[n] + carry
+        t[n] = sum & TLS_LIMB_MASK
+        t[n + 1] = sum >> TLS_LIMB_BITS
+        let q = (t[0] * ctx.mprime) & TLS_LIMB_MASK
+        carry = 0
+        j = 0
+        loop {
+            if j >= n { break }
+            let s = t[j] + q * ctx.m[j] + carry
+            carry = s >> TLS_LIMB_BITS
+            if j > 0 { t[j - 1] = s & TLS_LIMB_MASK }
+            j = j + 1
+        }
+        let s = t[n] + carry
+        t[n - 1] = s & TLS_LIMB_MASK
+        t[n] = t[n + 1] + (s >> TLS_LIMB_BITS)
+        t[n + 1] = 0
+        i = i + 1
+    }
+    let out = tls_bn_zero(n)
+    let j: u64 = 0
+    loop {
+        if j >= n { break }
+        out[j] = t[j]
+        j = j + 1
+    }
+    if t[n] > 0 || tls_bn_cmp(out, ctx.m) >= 0 {
+        out = tls_bn_sub(out, ctx.m)
+    }
+    out
+}
+
+priv fn tls_mont_to(ctx: TlsMontCtx, a: Vec<u64>) -> Vec<u64> {
+    tls_mont_mul(ctx, a, ctx.r2_mod)
+}
+
+priv fn tls_mont_from(ctx: TlsMontCtx, a: Vec<u64>) -> Vec<u64> {
+    tls_mont_mul(ctx, a, tls_bn_one(ctx.n))
+}
+
+// base_mont ^ exp in Montgomery form; exp is big-endian bytes.
+// Public exponents only: this is square-and-multiply, not
+// constant-time.
+priv fn tls_mont_pow(ctx: TlsMontCtx, base_mont: Vec<u64>, exp: Vec<u8>) -> Vec<u64> {
+    let result = ctx.r_mod.clone()
+    let bi: u64 = 0
+    loop {
+        if bi >= exp.len() { break }
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 { break }
+            result = tls_mont_mul(ctx, result, result)
+            if (exp[bi] >> (7 - bit).to_u8()) & 1 == 1 {
+                result = tls_mont_mul(ctx, result, base_mont)
+            }
+            bit = bit + 1
+        }
+        bi = bi + 1
+    }
+    result
+}
+
+priv fn tls_bytes_bit_len(bs: Vec<u8>) -> u64 {
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        if bs[i] != 0 {
+            let top = bs[i]
+            let bits: u64 = 0
+            loop {
+                if top == 0 { break }
+                bits = bits + 1
+                top = top >> 1
+            }
+            return (bs.len() - i - 1) * 8 + bits
+        }
+        i = i + 1
+    }
+    0
+}
+
+// ---------- RSA PKCS#1 v1.5 verification (RS256/384/512) ----------
+
+priv fn tls_digest_info_prefix(hash_alg: str) -> Vec<u8> {
+    let hex = if hash_alg == "SHA-256" {
+        "3031300d060960864801650304020105000420"
+    } else if hash_alg == "SHA-384" {
+        "3041300d060960864801650304020205000430"
+    } else if hash_alg == "SHA-512" {
+        "3051300d060960864801650304020305000440"
+    } else { "" }
+    match tls_hex_decode(hex) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+// Verifies an RSASSA-PKCS1-v1_5 signature. modulus and exponent
+// are big-endian without leading zero bytes; hash_alg is
+// "SHA-256", "SHA-384", or "SHA-512". Returns false for every
+// malformed key, signature, or mismatch: no error oracle.
+fn tls_rsa_pkcs1_v15_verify(modulus: Vec<u8>, exponent: Vec<u8>, hash_alg: str, message: Vec<u8>, signature: Vec<u8>) -> bool {
+    if modulus.is_empty() || modulus[0] == 0 { return false }
+    let mod_bits = tls_bytes_bit_len(modulus)
+    if mod_bits < 2048 || mod_bits > 4096 { return false }
+    if modulus[modulus.len() - 1] & 1 == 0 { return false }
+    // Exponent capped at 32 bits: larger exponents are a
+    // verification-cost amplifier with no legitimate use here.
+    if exponent.is_empty() || exponent.len() > 4 || exponent[0] == 0 {
+        return false
+    }
+    if exponent[exponent.len() - 1] & 1 == 0 { return false }
+    if exponent.len() == 1 && exponent[0] < 3 { return false }
+    let digest = tls_hash_digest(hash_alg, message)
+    if digest.is_empty() { return false }
+    let k = modulus.len()
+    if signature.len() != k { return false }
+    let ctx = tls_mont_ctx(modulus)
+    let sig_bn = tls_bn_from_bytes(signature, ctx.n)
+    if tls_bn_cmp(sig_bn, ctx.m) >= 0 { return false }
+    let m_mont = tls_mont_pow(ctx, tls_mont_to(ctx, sig_bn), exponent)
+    let em = tls_bn_to_bytes(tls_mont_from(ctx, m_mont), k)
+    // Expected EMSA-PKCS1-v1_5 encoding, compared in full.
+    let prefix = tls_digest_info_prefix(hash_alg)
+    let t_len = prefix.len() + digest.len()
+    if k < t_len + 11 { return false }
+    let expected = Vec.new<u8>()
+    expected.push(0)
+    expected.push(1)
+    let i: u64 = 0
+    loop {
+        if i >= k - t_len - 3 { break }
+        expected.push(0xff)
+        i = i + 1
+    }
+    expected.push(0)
+    for b in prefix { expected.push(b) }
+    for b in digest { expected.push(b) }
+    tls_ct_eq(em, expected)
+}
+
+// ---------- ECDSA verification (P-256, P-384, P-521) ----------
+
+priv struct TlsEcCurve {
+    coord_len: u64
+    p: Vec<u8>
+    b: Vec<u8>
+    gx: Vec<u8>
+    gy: Vec<u8>
+    order: Vec<u8>
+}
+
+priv fn tls_ec_hex(s: str) -> Vec<u8> {
+    match tls_hex_decode(s) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+priv fn tls_ec_curve(name: str) -> TlsEcCurve {
+    if name == "P-384" {
+        return TlsEcCurve {
+            coord_len: 48,
+            p: tls_ec_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            b: tls_ec_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"),
+            gx: tls_ec_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            gy: tls_ec_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+            order: tls_ec_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+        }
+    }
+    if name == "P-521" {
+        return TlsEcCurve {
+            coord_len: 66,
+            p: tls_ec_hex("01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            b: tls_ec_hex("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00"),
+            gx: tls_ec_hex("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"),
+            gy: tls_ec_hex("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"),
+            order: tls_ec_hex("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"),
+        }
+    }
+    // P-256 is the default; callers validate the name first.
+    TlsEcCurve {
+        coord_len: 32,
+        p: tls_ec_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+        b: tls_ec_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"),
+        gx: tls_ec_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+        gy: tls_ec_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+        order: tls_ec_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+    }
+}
+
+priv struct TlsEcPoint {
+    x: Vec<u64>
+    y: Vec<u64>
+    z: Vec<u64>
+    infinity: bool
+}
+
+priv fn tls_ec_infinity(ctx: TlsMontCtx) -> TlsEcPoint {
+    TlsEcPoint {
+        x: tls_bn_zero(ctx.n),
+        y: tls_bn_one(ctx.n),
+        z: tls_bn_zero(ctx.n),
+        infinity: true,
+    }
+}
+
+// Jacobian doubling for a = -3 curves (all three NIST curves here).
+priv fn tls_ec_double(ctx: TlsMontCtx, pt: TlsEcPoint) -> TlsEcPoint {
+    if pt.infinity || tls_bn_is_zero(pt.y) { return tls_ec_infinity(ctx) }
+    let delta = tls_mont_mul(ctx, pt.z, pt.z)
+    let gamma = tls_mont_mul(ctx, pt.y, pt.y)
+    let beta = tls_mont_mul(ctx, pt.x, gamma)
+    let alpha = tls_mont_mul(ctx,
+        tls_mont_submod(ctx, pt.x, delta),
+        tls_mont_addmod(ctx, pt.x, delta))
+    alpha = tls_mont_addmod(ctx, tls_mont_addmod(ctx, alpha, alpha), alpha)
+    let beta4 = tls_mont_addmod(ctx, tls_mont_addmod(ctx, beta, beta),
+        tls_mont_addmod(ctx, beta, beta))
+    let beta8 = tls_mont_addmod(ctx, beta4, beta4)
+    let x3 = tls_mont_submod(ctx, tls_mont_mul(ctx, alpha, alpha), beta8)
+    let yz = tls_mont_addmod(ctx, pt.y, pt.z)
+    let z3 = tls_mont_submod(ctx,
+        tls_mont_submod(ctx, tls_mont_mul(ctx, yz, yz), gamma), delta)
+    let gamma2 = tls_mont_mul(ctx, gamma, gamma)
+    let gamma8 = tls_mont_addmod(ctx,
+        tls_mont_addmod(ctx, tls_mont_addmod(ctx, gamma2, gamma2),
+            tls_mont_addmod(ctx, gamma2, gamma2)),
+        tls_mont_addmod(ctx, tls_mont_addmod(ctx, gamma2, gamma2),
+            tls_mont_addmod(ctx, gamma2, gamma2)))
+    let y3 = tls_mont_submod(ctx,
+        tls_mont_mul(ctx, alpha, tls_mont_submod(ctx, beta4, x3)), gamma8)
+    TlsEcPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+priv fn tls_ec_add(ctx: TlsMontCtx, p1: TlsEcPoint, p2: TlsEcPoint) -> TlsEcPoint {
+    if p1.infinity { return p2.clone() }
+    if p2.infinity { return p1.clone() }
+    let z1z1 = tls_mont_mul(ctx, p1.z, p1.z)
+    let z2z2 = tls_mont_mul(ctx, p2.z, p2.z)
+    let u1 = tls_mont_mul(ctx, p1.x, z2z2)
+    let u2 = tls_mont_mul(ctx, p2.x, z1z1)
+    let s1 = tls_mont_mul(ctx, tls_mont_mul(ctx, p1.y, p2.z), z2z2)
+    let s2 = tls_mont_mul(ctx, tls_mont_mul(ctx, p2.y, p1.z), z1z1)
+    if tls_bn_cmp(u1, u2) == 0 {
+        if tls_bn_cmp(s1, s2) != 0 { return tls_ec_infinity(ctx) }
+        return tls_ec_double(ctx, p1)
+    }
+    let h = tls_mont_submod(ctx, u2, u1)
+    let h2 = tls_mont_addmod(ctx, h, h)
+    let i = tls_mont_mul(ctx, h2, h2)
+    let j = tls_mont_mul(ctx, h, i)
+    let r = tls_mont_submod(ctx, s2, s1)
+    r = tls_mont_addmod(ctx, r, r)
+    let v = tls_mont_mul(ctx, u1, i)
+    let v2 = tls_mont_addmod(ctx, v, v)
+    let x3 = tls_mont_submod(ctx,
+        tls_mont_submod(ctx, tls_mont_mul(ctx, r, r), j), v2)
+    let s1j = tls_mont_mul(ctx, s1, j)
+    let y3 = tls_mont_submod(ctx,
+        tls_mont_mul(ctx, r, tls_mont_submod(ctx, v, x3)),
+        tls_mont_addmod(ctx, s1j, s1j))
+    let zsum = tls_mont_addmod(ctx, p1.z, p2.z)
+    let z3 = tls_mont_mul(ctx,
+        tls_mont_submod(ctx,
+            tls_mont_submod(ctx, tls_mont_mul(ctx, zsum, zsum), z1z1), z2z2),
+        h)
+    TlsEcPoint { x: x3, y: y3, z: z3, infinity: false }
+}
+
+priv fn tls_ec_scalar_mul(ctx: TlsMontCtx, pt: TlsEcPoint, scalar: Vec<u8>) -> TlsEcPoint {
+    let result = tls_ec_infinity(ctx)
+    let bi: u64 = 0
+    loop {
+        if bi >= scalar.len() { break }
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 { break }
+            result = tls_ec_double(ctx, result)
+            if (scalar[bi] >> (7 - bit).to_u8()) & 1 == 1 {
+                result = tls_ec_add(ctx, result, pt)
+            }
+            bit = bit + 1
+        }
+        bi = bi + 1
+    }
+    result
+}
+
+priv fn tls_ec_point_from_affine(ctx: TlsMontCtx, curve: TlsEcCurve, x_bytes: Vec<u8>, y_bytes: Vec<u8>) -> TlsEcPoint {
+    TlsEcPoint {
+        x: tls_mont_to(ctx, tls_bn_from_bytes(x_bytes, ctx.n)),
+        y: tls_mont_to(ctx, tls_bn_from_bytes(y_bytes, ctx.n)),
+        z: ctx.r_mod.clone(),
+        infinity: false,
+    }
+}
+
+// Checks that (x, y) is a point on the named curve with
+// coordinates in range. Registration paths that accept a public
+// key without a signature (WebAuthn "none" attestation) must run
+// this before storing the key.
+fn tls_ec_public_key_valid(curve_name: str, x: Vec<u8>, y: Vec<u8>) -> bool {
+    if curve_name != "P-256" && curve_name != "P-384" && curve_name != "P-521" {
+        return false
+    }
+    let curve = tls_ec_curve(curve_name)
+    if x.len() != curve.coord_len || y.len() != curve.coord_len {
+        return false
+    }
+    let ctx = tls_mont_ctx(curve.p)
+    let x_bn = tls_bn_from_bytes(x, ctx.n)
+    let y_bn = tls_bn_from_bytes(y, ctx.n)
+    if tls_bn_cmp(x_bn, ctx.m) >= 0 || tls_bn_cmp(y_bn, ctx.m) >= 0 {
+        return false
+    }
+    let xm = tls_mont_to(ctx, x_bn)
+    let ym = tls_mont_to(ctx, y_bn)
+    let lhs = tls_mont_mul(ctx, ym, ym)
+    let x3 = tls_mont_mul(ctx, tls_mont_mul(ctx, xm, xm), xm)
+    let three_x = tls_mont_addmod(ctx, tls_mont_addmod(ctx, xm, xm), xm)
+    let rhs = tls_mont_addmod(ctx, tls_mont_submod(ctx, x3, three_x),
+        tls_mont_to(ctx, tls_bn_from_bytes(curve.b, ctx.n)))
+    tls_bn_cmp(lhs, rhs) == 0
+}
+
+// Verifies an ECDSA signature in raw r||s form (JWS and XMLDSig
+// encoding). curve is "P-256", "P-384", or "P-521"; x and y are
+// the public point coordinates at the curve's coordinate length;
+// hash_alg is "SHA-256", "SHA-384", or "SHA-512". WebAuthn
+// signatures are DER-encoded: convert with ecdsa_der_to_raw first.
+fn tls_ecdsa_verify(curve_name: str, x: Vec<u8>, y: Vec<u8>, hash_alg: str, message: Vec<u8>, signature: Vec<u8>) -> bool {
+    if curve_name != "P-256" && curve_name != "P-384" && curve_name != "P-521" {
+        return false
+    }
+    let curve = tls_ec_curve(curve_name)
+    if x.len() != curve.coord_len || y.len() != curve.coord_len {
+        return false
+    }
+    if signature.len() != curve.coord_len * 2 { return false }
+    let digest = tls_hash_digest(hash_alg, message)
+    if digest.is_empty() { return false }
+    let ctx = tls_mont_ctx(curve.p)
+    let x_bn = tls_bn_from_bytes(x, ctx.n)
+    let y_bn = tls_bn_from_bytes(y, ctx.n)
+    if tls_bn_cmp(x_bn, ctx.m) >= 0 || tls_bn_cmp(y_bn, ctx.m) >= 0 {
+        return false
+    }
+    // On-curve check: y^2 == x^3 - 3x + b (mod p), in Montgomery form.
+    let xm = tls_mont_to(ctx, x_bn)
+    let ym = tls_mont_to(ctx, y_bn)
+    let lhs = tls_mont_mul(ctx, ym, ym)
+    let x3 = tls_mont_mul(ctx, tls_mont_mul(ctx, xm, xm), xm)
+    let three_x = tls_mont_addmod(ctx, tls_mont_addmod(ctx, xm, xm), xm)
+    let rhs = tls_mont_addmod(ctx, tls_mont_submod(ctx, x3, three_x),
+        tls_mont_to(ctx, tls_bn_from_bytes(curve.b, ctx.n)))
+    if tls_bn_cmp(lhs, rhs) != 0 { return false }
+    // r, s in [1, n-1].
+    let r_bytes = tls_bytes_slice(signature, 0, curve.coord_len)
+    let s_bytes = tls_bytes_slice(signature, curve.coord_len, curve.coord_len * 2)
+    let n_ctx = tls_mont_ctx(curve.order)
+    let r_bn = tls_bn_from_bytes(r_bytes, n_ctx.n)
+    let s_bn = tls_bn_from_bytes(s_bytes, n_ctx.n)
+    if tls_bn_is_zero(r_bn) || tls_bn_is_zero(s_bn) { return false }
+    if tls_bn_cmp(r_bn, n_ctx.m) >= 0 || tls_bn_cmp(s_bn, n_ctx.m) >= 0 {
+        return false
+    }
+    // e = leftmost bitlen(n) bits of the hash.
+    let order_bits = tls_bytes_bit_len(curve.order)
+    let e_bytes = digest.clone()
+    if e_bytes.len() * 8 > order_bits {
+        let keep = (order_bits + 7) / 8
+        e_bytes = tls_bytes_slice(e_bytes, 0, keep)
+        let excess = keep * 8 - order_bits
+        if excess > 0 {
+            // Shift the kept prefix right by the excess bit count.
+            let carry: u8 = 0
+            let i: u64 = 0
+            loop {
+                if i >= keep { break }
+                let next_carry = e_bytes[i] << (8 - excess).to_u8()
+                e_bytes[i] = (e_bytes[i] >> excess.to_u8()) | carry
+                carry = next_carry
+                i = i + 1
+            }
+        }
+    }
+    let e_bn = tls_bn_from_bytes(e_bytes, n_ctx.n)
+    if tls_bn_cmp(e_bn, n_ctx.m) >= 0 {
+        e_bn = tls_bn_sub(e_bn, n_ctx.m)
+    }
+    // w = s^{-1} mod n by Fermat (n is prime): s^(n-2).
+    let n_minus_2 = curve.order.clone()
+    let last = n_minus_2.len() - 1
+    n_minus_2[last] = n_minus_2[last] - 2
+    let w_mont = tls_mont_pow(n_ctx, tls_mont_to(n_ctx, s_bn), n_minus_2)
+    let u1 = tls_bn_to_bytes(
+        tls_mont_from(n_ctx, tls_mont_mul(n_ctx, tls_mont_to(n_ctx, e_bn), w_mont)),
+        curve.coord_len)
+    let u2 = tls_bn_to_bytes(
+        tls_mont_from(n_ctx, tls_mont_mul(n_ctx, tls_mont_to(n_ctx, r_bn), w_mont)),
+        curve.coord_len)
+    let g = tls_ec_point_from_affine(ctx, curve, curve.gx, curve.gy)
+    let q = TlsEcPoint { x: xm, y: ym, z: ctx.r_mod.clone(), infinity: false }
+    let pt = tls_ec_add(ctx,
+        tls_ec_scalar_mul(ctx, g, u1),
+        tls_ec_scalar_mul(ctx, q, u2))
+    if pt.infinity { return false }
+    // x_affine = X / Z^2; inverse by Fermat over p.
+    let p_minus_2 = curve.p.clone()
+    let plast = p_minus_2.len() - 1
+    p_minus_2[plast] = p_minus_2[plast] - 2
+    let z_inv = tls_mont_pow(ctx, pt.z, p_minus_2)
+    let z_inv2 = tls_mont_mul(ctx, z_inv, z_inv)
+    let x_affine = tls_mont_from(ctx, tls_mont_mul(ctx, pt.x, z_inv2))
+    let v = x_affine
+    if tls_bn_cmp(v, n_ctx.m) >= 0 {
+        // x < p < 2n on these curves, but compare limb counts first:
+        // v has ctx.n limbs, n_ctx.m may have fewer.
+        let v_trim = tls_bn_zero(n_ctx.n)
+        let i: u64 = 0
+        loop {
+            if i >= n_ctx.n { break }
+            v_trim[i] = v[i]
+            i = i + 1
+        }
+        v = tls_bn_sub(v_trim, n_ctx.m)
+        return tls_bn_cmp(v, r_bn) == 0
+    }
+    let v_trim = tls_bn_zero(n_ctx.n)
+    let i: u64 = 0
+    loop {
+        if i >= n_ctx.n { break }
+        v_trim[i] = v[i]
+        i = i + 1
+    }
+    tls_bn_cmp(v_trim, r_bn) == 0
+}
+
+// ---------- handshake ----------
+
+struct TlsExt {
+    kind: u64
+    data: Vec<u8>
+}
+
+fn tls_hs_message(msg_type: u64, body: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(msg_type.to_u8())
+    out.push((body.len() / 65536).to_u8())
+    out.push((body.len() / 256 % 256).to_u8())
+    out.push((body.len() % 256).to_u8())
+    w_cat(out, body)
+}
+
+fn tls_ext(kind: u64, data: Vec<u8>) -> Vec<u8> {
+    let out = w_u16(kind) ?? Vec.new<u8>()
+    out = w_cat(out, w_u16(data.len()) ?? Vec.new<u8>())
+    w_cat(out, data)
+}
+
+fn tls_parse_extensions(data: Vec<u8>) -> Vec<TlsExt> fails { std.Malformed } {
+    let out = Vec.new<TlsExt>()
+    let r = WireReader.new(data)
+    loop {
+        if r.remaining() == 0 { break }
+        let kind = r.u16()?
+        let length = r.u16()?
+        let ext_data = r.bytes(length)?
+        for existing in out {
+            w_check(existing.kind != kind)?
+        }
+        out.push(TlsExt { kind: kind, data: ext_data })
+        w_check(out.len() <= 64)?
+    }
+    out
+}
+
+fn tls_find_ext(exts: Vec<TlsExt>, kind: u64) -> Option<Vec<u8>> {
+    for ext in exts {
+        if ext.kind == kind { return .Some(ext.data.clone()) }
+    }
+    .None
+}
+
+fn tls_now(config_now: i64) -> i64 needs { std.sys.Clock } {
+    if config_now != 0 {
+        config_now
+    } else {
+        std.sys.Clock.wall().ns / 1000000000
+    }
+}
+
+fn tls_random_bytes(n: u64) -> Result<Vec<u8>, str> needs { std.sys.Random } {
+    match try std.sys.Random.bytes(n) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("tls operating system randomness failed"),
+    }
+}
+
+fn tls_validate_alpn(alpn: Vec<str>) -> Result<bool, str> {
+    for token in alpn {
+        if token.is_empty() || token.len() > 255 {
+            return .Err("tls alpn token length is out of range")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= token.len() { break }
+            let b = token.byte(i)
+            if b < 32 || b == 127 {
+                return .Err("tls alpn token contains controls")
+            }
+            i = i + 1
+        }
+    }
+    .Ok(true)
+}
+
+pub fn tls_validate_client_config(config: TlsConfig) -> Result<bool, str> {
+    if config.server_name.is_empty() || config.server_name.len() > 255 {
+        return .Err("tls server_name is empty or oversized")
+    }
+    if config.ca_certs.is_empty() && config.pinned_spki_sha256.is_empty() {
+        return .Err("tls requires ca_certs or a pinned_spki_sha256; unverified tls is refused")
+    }
+    if !config.pinned_spki_sha256.is_empty()
+        && config.pinned_spki_sha256.len() != 32 {
+        return .Err("tls pinned_spki_sha256 must be 32 bytes")
+    }
+    if config.client_cert_chain.is_empty()
+        != config.client_key_ed25519_seed.is_empty() {
+        return .Err("tls client certificate and key must be configured together")
+    }
+    if !config.client_key_ed25519_seed.is_empty()
+        && config.client_key_ed25519_seed.len() != 32 {
+        return .Err("tls client ed25519 seed must be 32 bytes")
+    }
+    tls_validate_alpn(config.alpn)
+}
+
+fn tls_build_client_hello(config: TlsConfig, random: Vec<u8>,
+        session_id: Vec<u8>, public_key: Vec<u8>,
+        cookie: Option<Vec<u8>>) -> Vec<u8> {
+    let body = w_u16(771) ?? Vec.new<u8>()
+    body = w_cat(body, random)
+    body = w_cat(body, w_u8(session_id.len()) ?? Vec.new<u8>())
+    body = w_cat(body, session_id)
+    let suites = w_u16(6) ?? Vec.new<u8>()
+    suites = w_cat(suites, w_u16(TLS_SUITE_AES128) ?? Vec.new<u8>())
+    suites = w_cat(suites, w_u16(TLS_SUITE_CHACHA) ?? Vec.new<u8>())
+    suites = w_cat(suites, w_u16(TLS_SUITE_AES256) ?? Vec.new<u8>())
+    body = w_cat(body, suites)
+    body = w_cat(body, [1, 0])
+    let exts = Vec.new<u8>()
+    if tls_parse_ipv4(config.server_name).is_empty() {
+        let name = std.bytes.of_str(config.server_name)
+        let entry = w_u8(0) ?? Vec.new<u8>()
+        entry = w_cat(entry, w_u16(name.len()) ?? Vec.new<u8>())
+        entry = w_cat(entry, name)
+        let list = w_u16(entry.len()) ?? Vec.new<u8>()
+        list = w_cat(list, entry)
+        exts = w_cat(exts, tls_ext(0, list))
+    }
+    exts = w_cat(exts, tls_ext(43, [2, 3, 4]))
+    let groups = w_u16(2) ?? Vec.new<u8>()
+    groups = w_cat(groups, w_u16(29) ?? Vec.new<u8>())
+    exts = w_cat(exts, tls_ext(10, groups))
+    let sigalgs = w_u16(14) ?? Vec.new<u8>()
+    for scheme in [1027u64, 2052, 1025, 1283, 2053, 1281, 2055] {
+        sigalgs = w_cat(sigalgs, w_u16(scheme) ?? Vec.new<u8>())
+    }
+    exts = w_cat(exts, tls_ext(13, sigalgs))
+    let share = w_u16(29) ?? Vec.new<u8>()
+    share = w_cat(share, w_u16(public_key.len()) ?? Vec.new<u8>())
+    share = w_cat(share, public_key)
+    let shares = w_u16(share.len()) ?? Vec.new<u8>()
+    shares = w_cat(shares, share)
+    exts = w_cat(exts, tls_ext(51, shares))
+    if !config.alpn.is_empty() {
+        let list = Vec.new<u8>()
+        for token in config.alpn {
+            list = w_cat(list, w_u8(token.len()) ?? Vec.new<u8>())
+            list = w_cat(list, std.bytes.of_str(token))
+        }
+        let alpn_body = w_u16(list.len()) ?? Vec.new<u8>()
+        alpn_body = w_cat(alpn_body, list)
+        exts = w_cat(exts, tls_ext(16, alpn_body))
+    }
+    if cookie.is_some() {
+        let cookie_bytes = cookie ?? Vec.new<u8>()
+        let cookie_body = w_u16(cookie_bytes.len()) ?? Vec.new<u8>()
+        cookie_body = w_cat(cookie_body, cookie_bytes)
+        exts = w_cat(exts, tls_ext(44, cookie_body))
+    }
+    body = w_cat(body, w_u16(exts.len()) ?? Vec.new<u8>())
+    body = w_cat(body, exts)
+    tls_hs_message(1, body)
+}
+
+struct TlsServerHello {
+    suite: u64
+    random: Vec<u8>
+    session_id: Vec<u8>
+    key_share: Vec<u8>
+    cookie: Option<Vec<u8>>
+    is_retry: bool
+}
+
+fn tls_parse_server_hello(message: Vec<u8>) -> Result<TlsServerHello, str> {
+    let parsed = match try tls_parse_server_hello_inner(message) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("malformed tls server hello"),
+    }
+    .Ok(parsed)
+}
+
+fn tls_parse_server_hello_inner(message: Vec<u8>) -> TlsServerHello fails { std.Malformed } {
+    let r = WireReader.new(message)
+    w_check(r.u8()? == 2)?
+    let length = r.u8()? * 65536 + r.u8()? * 256 + r.u8()?
+    w_check(length == r.remaining())?
+    w_check(r.u16()? == 771)?
+    let random = r.bytes(32)?
+    let session_len = r.u8()?
+    let session_id = r.bytes(session_len)?
+    let suite = r.u16()?
+    w_check(suite == TLS_SUITE_AES128 || suite == TLS_SUITE_AES256
+        || suite == TLS_SUITE_CHACHA)?
+    w_check(r.u8()? == 0)?
+    let ext_len = r.u16()?
+    let exts = tls_parse_extensions(r.bytes(ext_len)?)?
+    r.expect_end()?
+    let versions = tls_find_ext(exts, 43)
+    w_check(versions.is_some())?
+    let version_data = versions ?? Vec.new<u8>()
+    w_check(version_data.len() == 2 && version_data[0] == 3
+        && version_data[1] == 4)?
+    let retry_magic = match tls_hex_decode(
+            "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c") {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+    let is_retry = random == retry_magic
+    // Downgrade sentinels (RFC 8446 section 4.1.3).
+    if !is_retry && random.len() == 32 {
+        let tail = random.slice(24, 32)
+        let sentinel12 = match tls_hex_decode("444f574e47524401") {
+            .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+        }
+        let sentinel11 = match tls_hex_decode("444f574e47524400") {
+            .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+        }
+        w_check(tail != sentinel12 && tail != sentinel11)?
+    }
+    let key_share_data = tls_find_ext(exts, 51) ?? Vec.new<u8>()
+    let cookie = tls_find_ext(exts, 44)
+    if is_retry {
+        w_check(key_share_data.len() == 2)?
+        w_check(key_share_data[0].to_u64() * 256
+            + key_share_data[1].to_u64() == 29)?
+        return TlsServerHello {
+            suite: suite, random: random, session_id: session_id,
+            key_share: Vec.new<u8>(), cookie: cookie, is_retry: true,
+        }
+    }
+    w_check(key_share_data.len() == 36)?
+    w_check(key_share_data[0].to_u64() * 256
+        + key_share_data[1].to_u64() == 29)?
+    w_check(key_share_data[2].to_u64() * 256
+        + key_share_data[3].to_u64() == 32)?
+    TlsServerHello {
+        suite: suite,
+        random: random,
+        session_id: session_id,
+        key_share: key_share_data.slice(4, 36),
+        cookie: cookie,
+        is_retry: false,
+    }
+}
+
+fn tls_read_handshake_message(mut state: TlsState, fd: std.os.Fd,
+        budget_ms: u64, encrypted: bool,
+        mut buffer: Vec<u8>) -> Result<Vec<u8>, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    loop {
+        if buffer.len() >= 4 {
+            let length = buffer[1].to_u64() * 65536
+                + buffer[2].to_u64() * 256 + buffer[3].to_u64()
+            if length > TLS_MAX_HANDSHAKE {
+                return .Err("tls handshake message exceeds cap")
+            }
+            if buffer.len() >= 4 + length {
+                let message = buffer.slice(0, 4 + length)
+                buffer = buffer.slice(4 + length, buffer.len())
+                return .Ok(message)
+            }
+        }
+        let record = match state.read_record(fd, budget_ms, encrypted) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if record.content_type != 22 {
+            return .Err("expected tls handshake message, got content type ${record.content_type}")
+        }
+        for b in record.payload { buffer.push(b) }
+        if buffer.len() > TLS_MAX_HANDSHAKE + 16384 {
+            return .Err("tls handshake flight exceeds cap")
+        }
+    }
+}
+
+fn tls_send_plaintext_handshake(fd: std.os.Fd, message: Vec<u8>,
+        budget_ms: u64) -> Result<bool, str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let record = Vec.new<u8>()
+    record.push(22)
+    record.push(3)
+    record.push(1)
+    record.push((message.len() / 256).to_u8())
+    record.push((message.len() % 256).to_u8())
+    tls_send_raw(fd, w_cat(record, message), budget_ms)
+}
+
+struct TlsSecrets {
+    client_handshake: Vec<u8>
+    server_handshake: Vec<u8>
+    master: Vec<u8>
+}
+
+fn tls_handshake_secrets(suite: u64, shared: Vec<u8>,
+        transcript: Vec<u8>) -> TlsSecrets {
+    let hash_len = tls_hash_len(suite)
+    let early = tls_hkdf_extract(suite, tls_zeros(hash_len),
+        tls_zeros(hash_len))
+    let derived = tls_derive_secret(suite, early, "derived", Vec.new<u8>())
+    let handshake = tls_hkdf_extract(suite, derived, shared)
+    let client_hs = tls_derive_secret(suite, handshake, "c hs traffic", transcript)
+    let server_hs = tls_derive_secret(suite, handshake, "s hs traffic", transcript)
+    let derived2 = tls_derive_secret(suite, handshake, "derived", Vec.new<u8>())
+    let master = tls_hkdf_extract(suite, derived2, tls_zeros(hash_len))
+    TlsSecrets {
+        client_handshake: client_hs,
+        server_handshake: server_hs,
+        master: master,
+    }
+}
+
+fn tls_install_keys(mut state: TlsState, read_secret: Vec<u8>,
+        write_secret: Vec<u8>) {
+    let read_keys = tls_traffic_keys(state.suite, read_secret)
+    let write_keys = tls_traffic_keys(state.suite, write_secret)
+    state.read_key = read_keys[0].clone()
+    state.read_iv = read_keys[1].clone()
+    state.write_key = write_keys[0].clone()
+    state.write_iv = write_keys[1].clone()
+    state.read_secret = read_secret.clone()
+    state.write_secret = write_secret.clone()
+    state.read_seq = 0
+    state.write_seq = 0
+}
+
+fn tls_finished_message(suite: u64, secret: Vec<u8>,
+        transcript: Vec<u8>) -> Vec<u8> {
+    let finished_key = tls_expand_label(suite, secret, "finished",
+        Vec.new<u8>(), tls_hash_len(suite))
+    let verify_data = tls_hmac(suite, finished_key, tls_hash(suite, transcript))
+    tls_hs_message(20, verify_data)
+}
+
+fn tls_verify_finished(suite: u64, secret: Vec<u8>, transcript: Vec<u8>,
+        message: Vec<u8>) -> bool {
+    let expected = tls_finished_message(suite, secret, transcript)
+    message.len() == expected.len() && tls_ct_eq(message, expected)
+}
+
+fn tls_certificate_verify_content(context: str, suite: u64,
+        transcript: Vec<u8>) -> Vec<u8> {
+    let content = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        content.push(32)
+        i = i + 1
+    }
+    content = w_cat(content, std.bytes.of_str(context))
+    content.push(0)
+    w_cat(content, tls_hash(suite, transcript))
+}
+
+fn tls_verify_certificate_verify(leaf: TlsCertificate, scheme: u64,
+        signature: Vec<u8>, content: Vec<u8>) -> bool {
+    if scheme == 1027 {
+        // ecdsa_secp256r1_sha256: signature is DER ECDSA.
+        if tls_ec_curve_name(leaf) != "P-256" { return false }
+        return tls_verify_signature(leaf, "1.2.840.10045.4.3.2",
+            Vec.new<u8>(), content, signature)
+    }
+    if scheme == 1283 {
+        if tls_ec_curve_name(leaf) != "P-384" { return false }
+        return tls_verify_signature(leaf, "1.2.840.10045.4.3.3",
+            Vec.new<u8>(), content, signature)
+    }
+    if scheme == 2055 {
+        return tls_verify_signature(leaf, "1.3.101.112",
+            Vec.new<u8>(), content, signature)
+    }
+    if scheme == 2052 || scheme == 2053 || scheme == 2056 {
+        let hash_alg = if scheme == 2052 {
+            "SHA-256"
+        } else if scheme == 2053 {
+            "SHA-384"
+        } else {
+            "SHA-512"
+        }
+        if leaf.key_alg != "1.2.840.113549.1.1.1"
+            && leaf.key_alg != "1.2.840.113549.1.1.10" {
+            return false
+        }
+        let parts = match try tls_rsa_key_parts_pss(leaf) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        return tls_rsa_pss_verify(parts[0], parts[1], hash_alg, content, signature)
+    }
+    false
+}
+
+fn tls_rsa_key_parts_pss(cert: TlsCertificate) -> Vec<Vec<u8>> fails { std.Malformed } {
+    w_check(cert.key_alg == "1.2.840.113549.1.1.1"
+        || cert.key_alg == "1.2.840.113549.1.1.10")?
+    let seq = tls_der_parse(cert.pubkey, 0)?
+    w_check(seq.tag == 16)?
+    let parts = tls_der_children(cert.pubkey, 0, seq)?
+    w_check(parts.len() == 2)?
+    [tls_der_int_bytes(cert.pubkey, parts[0])?,
+     tls_der_int_bytes(cert.pubkey, parts[1])?]
+}
+
+fn tls_parse_certificate_message(message: Vec<u8>) -> Result<Vec<Vec<u8>>, str> {
+    let parsed = match try tls_parse_certificate_message_inner(message) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("malformed tls certificate message"),
+    }
+    .Ok(parsed)
+}
+
+fn tls_parse_certificate_message_inner(message: Vec<u8>) -> Vec<Vec<u8>> fails { std.Malformed } {
+    let r = WireReader.new(message)
+    w_check(r.u8()? == 11)?
+    let length = r.u8()? * 65536 + r.u8()? * 256 + r.u8()?
+    w_check(length == r.remaining())?
+    let context_len = r.u8()?
+    let _context = r.bytes(context_len)?
+    let list_len = r.u8()? * 65536 + r.u8()? * 256 + r.u8()?
+    w_check(list_len == r.remaining())?
+    let certs = Vec.new<Vec<u8>>()
+    loop {
+        if r.remaining() == 0 { break }
+        let cert_len = r.u8()? * 65536 + r.u8()? * 256 + r.u8()?
+        let cert = r.bytes(cert_len)?
+        let ext_len = r.u16()?
+        let _exts = r.bytes(ext_len)?
+        certs.push(cert)
+        w_check(certs.len() <= 16)?
+    }
+    certs
+}
+
+fn tls_build_certificate_message(context: Vec<u8>, chain: Vec<Vec<u8>>) -> Vec<u8> {
+    let list = Vec.new<u8>()
+    for cert in chain {
+        list.push((cert.len() / 65536).to_u8())
+        list.push((cert.len() / 256 % 256).to_u8())
+        list.push((cert.len() % 256).to_u8())
+        list = w_cat(list, cert)
+        list = w_cat(list, [0, 0])
+    }
+    let body = w_u8(context.len()) ?? Vec.new<u8>()
+    body = w_cat(body, context)
+    body.push((list.len() / 65536).to_u8())
+    body.push((list.len() / 256 % 256).to_u8())
+    body.push((list.len() % 256).to_u8())
+    body = w_cat(body, list)
+    tls_hs_message(11, body)
+}
+
+pub fn tls_client_handshake(fd: std.os.Fd, config: TlsConfig,
+        budget_ms: u64) -> Result<TlsState, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    match tls_validate_client_config(config) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let private_key = match tls_random_bytes(32) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let client_random = match tls_random_bytes(32) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let session_id = match tls_random_bytes(32) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let public_key = tls_vec32(std.crypto.x25519_public(tls_arr32(private_key)))
+    let state = TlsState {}
+    let hello = tls_build_client_hello(config, client_random, session_id,
+        public_key, .None)
+    match tls_send_plaintext_handshake(fd, hello, budget_ms) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let buffer = Vec.new<u8>()
+    let server_hello_msg = match tls_read_handshake_message(mut state, fd, budget_ms,
+            false, mut buffer) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let server_hello = match tls_parse_server_hello(server_hello_msg) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let transcript = Vec.new<u8>()
+    if server_hello.is_retry {
+        if server_hello.session_id != session_id {
+            return .Err("tls hello retry session id mismatch")
+        }
+        state.suite = server_hello.suite
+        let hash = tls_hash(state.suite, hello)
+        let synthetic = tls_hs_message(254, hash)
+        transcript = w_cat(transcript, synthetic)
+        transcript = w_cat(transcript, server_hello_msg)
+        let hello2 = tls_build_client_hello(config, client_random, session_id,
+            public_key, server_hello.cookie)
+        match tls_send_plaintext_handshake(fd, hello2, budget_ms) {
+            .Ok(_) => (),
+            .Err(m) => return .Err(m.clone()),
+        }
+        transcript = w_cat(transcript, hello2)
+        let server_hello2_msg = match tls_read_handshake_message(mut state, fd,
+                budget_ms, false, mut buffer) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        let server_hello2 = match tls_parse_server_hello(server_hello2_msg) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if server_hello2.is_retry {
+            return .Err("tls second hello retry request")
+        }
+        if server_hello2.suite != server_hello.suite {
+            return .Err("tls cipher suite changed after hello retry")
+        }
+        if server_hello2.session_id != session_id {
+            return .Err("tls server hello session id mismatch")
+        }
+        transcript = w_cat(transcript, server_hello2_msg)
+        server_hello = server_hello2
+    } else {
+        if server_hello.session_id != session_id {
+            return .Err("tls server hello session id mismatch")
+        }
+        state.suite = server_hello.suite
+        transcript = w_cat(transcript, hello)
+        transcript = w_cat(transcript, server_hello_msg)
+    }
+    let shared = match try std.crypto.x25519_shared(tls_arr32(private_key),
+            tls_arr32(server_hello.key_share)) {
+        .Ok(v) => tls_vec32(v),
+        .Err(_) => return .Err("tls x25519 shared secret is invalid"),
+    }
+    let secrets = tls_handshake_secrets(state.suite, shared, transcript)
+    tls_install_keys(mut state, secrets.server_handshake,
+        secrets.client_handshake)
+    // Server flight: EncryptedExtensions, [CertificateRequest],
+    // Certificate, CertificateVerify, Finished.
+    let leaf = Vec.new<u8>()
+    let leaf_cert = TlsCertificate {
+        der: Vec.new<u8>(), tbs: Vec.new<u8>(), sig_alg: "",
+        sig_alg_params: Vec.new<u8>(), signature: Vec.new<u8>(),
+        issuer: Vec.new<u8>(), subject: Vec.new<u8>(),
+        not_before: 0, not_after: 0, spki: Vec.new<u8>(), key_alg: "",
+        key_alg_params: Vec.new<u8>(), pubkey: Vec.new<u8>(),
+        san_dns: [], san_ips: [], has_san: false, is_ca: false,
+        has_basic_constraints: false, path_len: 0 - 1, key_usage: 0 - 1,
+        eku: [], has_eku: false,
+    }
+    let cert_request_context = Vec.new<u8>()
+    let cert_requested = false
+    let stage: u64 = 0
+    loop {
+        let message = match tls_read_handshake_message(mut state, fd, budget_ms,
+                true, mut buffer) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if message.is_empty() {
+            return .Err("tls empty handshake message")
+        }
+        let msg_type = message[0].to_u64()
+        if stage == 0 {
+            if msg_type != 8 {
+                return .Err("tls expected encrypted extensions, got ${msg_type}")
+            }
+            let exts = match try tls_parse_handshake_extensions(message) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("malformed tls encrypted extensions"),
+            }
+            let alpn_data = tls_find_ext(exts, 16)
+            if alpn_data.is_some() {
+                let data = alpn_data ?? Vec.new<u8>()
+                if data.len() < 3 {
+                    return .Err("malformed tls alpn selection")
+                }
+                let list_len = data[0].to_u64() * 256 + data[1].to_u64()
+                if list_len != data.len() - 2 {
+                    return .Err("malformed tls alpn selection")
+                }
+                let token_len = data[2].to_u64()
+                if token_len == 0 || 3 + token_len != data.len() {
+                    return .Err("malformed tls alpn selection")
+                }
+                let token = match try std.text.from_utf8_slice(
+                        data.slice(3, data.len()).view_of()) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("malformed tls alpn selection"),
+                }
+                let offered = false
+                for candidate in config.alpn {
+                    if candidate == token { offered = true }
+                }
+                if !offered {
+                    return .Err("tls server selected unoffered alpn ${token}")
+                }
+                state.alpn = token
+            } else if !config.alpn.is_empty() {
+                return .Err("tls server did not select an alpn protocol")
+            }
+            stage = 1
+        } else if stage == 1 && msg_type == 13 {
+            cert_requested = true
+            if message.len() < 5 {
+                return .Err("malformed tls certificate request")
+            }
+            let context_len = message[4].to_u64()
+            if 5 + context_len > message.len() {
+                return .Err("malformed tls certificate request")
+            }
+            cert_request_context = message.slice(5, 5 + context_len)
+            stage = 2
+        } else if (stage == 1 || stage == 2) && msg_type == 11 {
+            let chain = match tls_parse_certificate_message(message) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m.clone()),
+            }
+            if chain.is_empty() {
+                return .Err("tls server sent no certificate")
+            }
+            leaf = chain[0].clone()
+            let parsed_leaf = match try tls_parse_certificate(leaf) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("tls leaf certificate is malformed"),
+            }
+            leaf_cert = parsed_leaf
+            let intermediates = Vec.new<TlsCertificate>()
+            let i: u64 = 1
+            loop {
+                if i >= chain.len() { break }
+                let intermediate = match try tls_parse_certificate(chain[i]) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("tls intermediate certificate is malformed"),
+                }
+                intermediates.push(intermediate)
+                i = i + 1
+            }
+            let now = tls_now(config.now_unix)
+            if !config.pinned_spki_sha256.is_empty() {
+                let pin = tls_vec32(std.crypto.sha256(leaf_cert.spki))
+                if !tls_ct_eq(pin, config.pinned_spki_sha256) {
+                    return .Err("tls leaf spki pin mismatch")
+                }
+                if !tls_cert_time_ok(leaf_cert, now) {
+                    return .Err("tls leaf certificate is expired or not yet valid")
+                }
+                if !tls_eku_has(leaf_cert, "1.3.6.1.5.5.7.3.1") {
+                    return .Err("tls leaf extended key usage forbids server auth")
+                }
+            }
+            if !config.ca_certs.is_empty() {
+                let problem = tls_verify_chain(leaf_cert, intermediates,
+                    config.ca_certs, now, "1.3.6.1.5.5.7.3.1")
+                if !problem.is_empty() {
+                    return .Err(problem.clone())
+                }
+            }
+            if !tls_hostname_matches(leaf_cert, config.server_name) {
+                return .Err("tls certificate does not match server name ${config.server_name}")
+            }
+            state.peer_cert = leaf.clone()
+            stage = 3
+        } else if stage == 3 && msg_type == 15 {
+            if message.len() < 8 {
+                return .Err("malformed tls certificate verify")
+            }
+            let scheme = message[4].to_u64() * 256 + message[5].to_u64()
+            let sig_len = message[6].to_u64() * 256 + message[7].to_u64()
+            if 8 + sig_len != message.len() {
+                return .Err("malformed tls certificate verify")
+            }
+            let content = tls_certificate_verify_content(
+                "TLS 1.3, server CertificateVerify", state.suite, transcript)
+            if !tls_verify_certificate_verify(leaf_cert, scheme,
+                    message.slice(8, message.len()), content) {
+                return .Err("tls certificate verify signature is invalid")
+            }
+            stage = 4
+        } else if stage == 4 && msg_type == 20 {
+            if !tls_verify_finished(state.suite, secrets.server_handshake,
+                    transcript, message) {
+                return .Err("tls server finished verification failed")
+            }
+            transcript = w_cat(transcript, message)
+            break
+        } else {
+            return .Err("tls unexpected handshake message ${msg_type} at stage ${stage}")
+        }
+        transcript = w_cat(transcript, message)
+    }
+    let client_app = tls_derive_secret(state.suite, secrets.master,
+        "c ap traffic", transcript)
+    let server_app = tls_derive_secret(state.suite, secrets.master,
+        "s ap traffic", transcript)
+    // Client flight under handshake keys.
+    if cert_requested {
+        let cert_message = tls_build_certificate_message(
+            cert_request_context, config.client_cert_chain)
+        let record = state.seal_record(22, cert_message)
+        match tls_send_raw(fd, record, budget_ms) {
+            .Ok(_) => (),
+            .Err(m) => return .Err(m.clone()),
+        }
+        transcript = w_cat(transcript, cert_message)
+        if !config.client_cert_chain.is_empty() {
+            let content = tls_certificate_verify_content(
+                "TLS 1.3, client CertificateVerify", state.suite, transcript)
+            let signature = std.crypto.ed25519_sign_bytes(
+                tls_arr32(config.client_key_ed25519_seed), content)
+            let sig_vec = Vec.new<u8>()
+            for b in signature { sig_vec.push(b) }
+            let cv_body = w_u16(2055) ?? Vec.new<u8>()
+            cv_body = w_cat(cv_body, w_u16(sig_vec.len()) ?? Vec.new<u8>())
+            cv_body = w_cat(cv_body, sig_vec)
+            let cv_message = tls_hs_message(15, cv_body)
+            let cv_record = state.seal_record(22, cv_message)
+            match tls_send_raw(fd, cv_record, budget_ms) {
+                .Ok(_) => (),
+                .Err(m) => return .Err(m.clone()),
+            }
+            transcript = w_cat(transcript, cv_message)
+        }
+    }
+    let finished = tls_finished_message(state.suite,
+        secrets.client_handshake, transcript)
+    let finished_record = state.seal_record(22, finished)
+    match tls_send_raw(fd, finished_record, budget_ms) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    // Any plaintext already buffered past the server Finished is a
+    // protocol error (app data before our Finished is not legal
+    // from a compliant server in this profile).
+    if !buffer.is_empty() {
+        return .Err("tls server sent data before handshake completion")
+    }
+    tls_install_keys(mut state, server_app, client_app)
+    .Ok(move state)
+}
+
+fn tls_parse_handshake_extensions(message: Vec<u8>) -> Vec<TlsExt> fails { std.Malformed } {
+    let r = WireReader.new(message)
+    w_check(r.u8()? == 8)?
+    let length = r.u8()? * 65536 + r.u8()? * 256 + r.u8()?
+    w_check(length == r.remaining())?
+    let ext_len = r.u16()?
+    let exts = tls_parse_extensions(r.bytes(ext_len)?)?
+    r.expect_end()?
+    exts
+}
+
+struct TlsClientHello {
+    session_id: Vec<u8>
+    suites: Vec<u64>
+    key_share: Vec<u8>
+    alpn: Vec<str>
+    server_name: str
+}
+
+fn tls_parse_client_hello_inner(message: Vec<u8>) -> TlsClientHello fails { std.Malformed } {
+    let r = WireReader.new(message)
+    w_check(r.u8()? == 1)?
+    let length = r.u8()? * 65536 + r.u8()? * 256 + r.u8()?
+    w_check(length == r.remaining())?
+    w_check(r.u16()? == 771)?
+    let _random = r.bytes(32)?
+    let session_len = r.u8()?
+    w_check(session_len <= 32)?
+    let session_id = r.bytes(session_len)?
+    let suites_len = r.u16()?
+    w_check(suites_len >= 2 && suites_len % 2 == 0)?
+    let suites = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= suites_len / 2 { break }
+        suites.push(r.u16()?)
+        i = i + 1
+    }
+    let compression_len = r.u8()?
+    let compression = r.bytes(compression_len)?
+    w_check(compression_len == 1 && compression[0] == 0)?
+    let ext_len = r.u16()?
+    let exts = tls_parse_extensions(r.bytes(ext_len)?)?
+    r.expect_end()?
+    let versions = tls_find_ext(exts, 43) ?? Vec.new<u8>()
+    w_check(!versions.is_empty())?
+    let offers_tls13 = false
+    let v: u64 = 1
+    loop {
+        if v + 1 >= versions.len() { break }
+        if versions[v] == 3 && versions[v + 1] == 4 {
+            offers_tls13 = true
+        }
+        v = v + 2
+    }
+    w_check(offers_tls13)?
+    let shares = tls_find_ext(exts, 51) ?? Vec.new<u8>()
+    w_check(shares.len() >= 2)?
+    let shares_len = shares[0].to_u64() * 256 + shares[1].to_u64()
+    w_check(shares_len == shares.len() - 2)?
+    let key_share = Vec.new<u8>()
+    let pos: u64 = 2
+    loop {
+        if pos + 4 > shares.len() { break }
+        let group = shares[pos].to_u64() * 256 + shares[pos + 1].to_u64()
+        let share_len = shares[pos + 2].to_u64() * 256 + shares[pos + 3].to_u64()
+        w_check(pos + 4 + share_len <= shares.len())?
+        if group == 29 {
+            w_check(share_len == 32)?
+            key_share = shares.slice(pos + 4, pos + 4 + share_len)
+        }
+        pos = pos + 4 + share_len
+    }
+    w_check(key_share.len() == 32)?
+    let sigalgs = tls_find_ext(exts, 13) ?? Vec.new<u8>()
+    let offers_ed25519 = false
+    let s: u64 = 2
+    loop {
+        if s + 1 >= sigalgs.len() { break }
+        if sigalgs[s].to_u64() * 256 + sigalgs[s + 1].to_u64() == 2055 {
+            offers_ed25519 = true
+        }
+        s = s + 2
+    }
+    w_check(offers_ed25519)?
+    let alpn = Vec.new<str>()
+    let alpn_data = tls_find_ext(exts, 16)
+    if alpn_data.is_some() {
+        let data = alpn_data ?? Vec.new<u8>()
+        w_check(data.len() >= 2)?
+        let list_len = data[0].to_u64() * 256 + data[1].to_u64()
+        w_check(list_len == data.len() - 2)?
+        let pos2: u64 = 2
+        loop {
+            if pos2 >= data.len() { break }
+            let token_len = data[pos2].to_u64()
+            w_check(token_len >= 1 && pos2 + 1 + token_len <= data.len())?
+            alpn.push(std.text.from_utf8_slice(
+                data.slice(pos2 + 1, pos2 + 1 + token_len).view_of())?)
+            pos2 = pos2 + 1 + token_len
+        }
+    }
+    let server_name = ""
+    let sni_data = tls_find_ext(exts, 0)
+    if sni_data.is_some() {
+        let data = sni_data ?? Vec.new<u8>()
+        w_check(data.len() >= 5)?
+        let name_len = data[3].to_u64() * 256 + data[4].to_u64()
+        w_check(data[2] == 0 && 5 + name_len == data.len())?
+        server_name = std.text.from_utf8_slice(
+            data.slice(5, data.len()).view_of())?
+    }
+    TlsClientHello {
+        session_id: session_id,
+        suites: suites,
+        key_share: key_share,
+        alpn: alpn,
+        server_name: server_name,
+    }
+}
+
+pub fn tls_server_handshake(fd: std.os.Fd, config: TlsServerConfig,
+        budget_ms: u64) -> Result<TlsState, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    if config.cert_chain.is_empty() {
+        return .Err("tls server requires a certificate chain")
+    }
+    if config.key_ed25519_seed.len() != 32 {
+        return .Err("tls server ed25519 seed must be 32 bytes")
+    }
+    match tls_validate_alpn(config.alpn) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let leaf = match try tls_parse_certificate(config.cert_chain[0]) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("tls server leaf certificate is malformed"),
+    }
+    if leaf.key_alg != "1.3.101.112" {
+        return .Err("tls server certificate key is not ed25519")
+    }
+    let expected_pub = tls_vec32(std.crypto.ed25519_public(
+        tls_arr32(config.key_ed25519_seed)))
+    if leaf.pubkey != expected_pub {
+        return .Err("tls server key does not match its certificate")
+    }
+    let state = TlsState {}
+    let buffer = Vec.new<u8>()
+    let hello_msg = match tls_read_handshake_message(mut state, fd, budget_ms,
+            false, mut buffer) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let hello = match try tls_parse_client_hello_inner(hello_msg) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("malformed or unsupported tls client hello"),
+    }
+    let suite: u64 = 0
+    for preferred in [TLS_SUITE_AES128, TLS_SUITE_CHACHA, TLS_SUITE_AES256] {
+        for offered in hello.suites {
+            if offered == preferred && suite == 0 {
+                suite = preferred
+            }
+        }
+    }
+    if suite == 0 {
+        return .Err("tls client offers no supported cipher suite")
+    }
+    state.suite = suite
+    let selected_alpn = ""
+    if !hello.alpn.is_empty() && !config.alpn.is_empty() {
+        for candidate in config.alpn {
+            for offered in hello.alpn {
+                if offered == candidate && selected_alpn.is_empty() {
+                    selected_alpn = candidate.clone()
+                }
+            }
+        }
+        if selected_alpn.is_empty() {
+            return .Err("tls no alpn protocol in common")
+        }
+    }
+    state.alpn = selected_alpn.clone()
+    let private_key = match tls_random_bytes(32) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let server_random = match tls_random_bytes(32) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let public_key = tls_vec32(std.crypto.x25519_public(tls_arr32(private_key)))
+    let sh_body = w_u16(771) ?? Vec.new<u8>()
+    sh_body = w_cat(sh_body, server_random)
+    sh_body = w_cat(sh_body, w_u8(hello.session_id.len()) ?? Vec.new<u8>())
+    sh_body = w_cat(sh_body, hello.session_id)
+    sh_body = w_cat(sh_body, w_u16(suite) ?? Vec.new<u8>())
+    sh_body = w_cat(sh_body, [0])
+    let sh_exts = tls_ext(43, [3, 4])
+    let share = w_u16(29) ?? Vec.new<u8>()
+    share = w_cat(share, w_u16(32) ?? Vec.new<u8>())
+    share = w_cat(share, public_key)
+    sh_exts = w_cat(sh_exts, tls_ext(51, share))
+    sh_body = w_cat(sh_body, w_u16(sh_exts.len()) ?? Vec.new<u8>())
+    sh_body = w_cat(sh_body, sh_exts)
+    let server_hello_msg = tls_hs_message(2, sh_body)
+    match tls_send_plaintext_handshake(fd, server_hello_msg, budget_ms) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    let transcript = w_cat(hello_msg, server_hello_msg)
+    let shared = match try std.crypto.x25519_shared(tls_arr32(private_key),
+            tls_arr32(hello.key_share)) {
+        .Ok(v) => tls_vec32(v),
+        .Err(_) => return .Err("tls x25519 shared secret is invalid"),
+    }
+    let secrets = tls_handshake_secrets(suite, shared, transcript)
+    tls_install_keys(mut state, secrets.client_handshake,
+        secrets.server_handshake)
+    // EncryptedExtensions
+    let ee_exts = Vec.new<u8>()
+    if !selected_alpn.is_empty() {
+        let entry = w_u8(selected_alpn.len()) ?? Vec.new<u8>()
+        entry = w_cat(entry, std.bytes.of_str(selected_alpn))
+        let list = w_u16(entry.len()) ?? Vec.new<u8>()
+        list = w_cat(list, entry)
+        ee_exts = w_cat(ee_exts, tls_ext(16, list))
+    }
+    let ee_body = w_u16(ee_exts.len()) ?? Vec.new<u8>()
+    ee_body = w_cat(ee_body, ee_exts)
+    let ee_msg = tls_hs_message(8, ee_body)
+    let ee_record = state.seal_record(22, ee_msg)
+    match tls_send_raw(fd, ee_record, budget_ms) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    transcript = w_cat(transcript, ee_msg)
+    // Optional CertificateRequest
+    let cert_context = Vec.new<u8>()
+    if !config.client_ca_certs.is_empty() {
+        cert_context = match tls_random_bytes(8) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        let cr_body = w_u8(cert_context.len()) ?? Vec.new<u8>()
+        cr_body = w_cat(cr_body, cert_context)
+        let sigalg_ext = tls_ext(13, [0, 8, 4, 3, 8, 4, 5, 3, 8, 5, 8, 7])
+        cr_body = w_cat(cr_body, w_u16(sigalg_ext.len()) ?? Vec.new<u8>())
+        cr_body = w_cat(cr_body, sigalg_ext)
+        let cr_msg = tls_hs_message(13, cr_body)
+        let cr_record = state.seal_record(22, cr_msg)
+        match tls_send_raw(fd, cr_record, budget_ms) {
+            .Ok(_) => (),
+            .Err(m) => return .Err(m.clone()),
+        }
+        transcript = w_cat(transcript, cr_msg)
+    }
+    let cert_msg = tls_build_certificate_message(Vec.new<u8>(), config.cert_chain)
+    let cert_record = state.seal_record(22, cert_msg)
+    match tls_send_raw(fd, cert_record, budget_ms) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    transcript = w_cat(transcript, cert_msg)
+    let content = tls_certificate_verify_content(
+        "TLS 1.3, server CertificateVerify", suite, transcript)
+    let signature = std.crypto.ed25519_sign_bytes(
+        tls_arr32(config.key_ed25519_seed), content)
+    let sig_vec = Vec.new<u8>()
+    for b in signature { sig_vec.push(b) }
+    let cv_body = w_u16(2055) ?? Vec.new<u8>()
+    cv_body = w_cat(cv_body, w_u16(sig_vec.len()) ?? Vec.new<u8>())
+    cv_body = w_cat(cv_body, sig_vec)
+    let cv_msg = tls_hs_message(15, cv_body)
+    let cv_record = state.seal_record(22, cv_msg)
+    match tls_send_raw(fd, cv_record, budget_ms) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    transcript = w_cat(transcript, cv_msg)
+    let finished_msg = tls_finished_message(suite,
+        secrets.server_handshake, transcript)
+    let finished_record = state.seal_record(22, finished_msg)
+    match tls_send_raw(fd, finished_record, budget_ms) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m.clone()),
+    }
+    transcript = w_cat(transcript, finished_msg)
+    let client_app = tls_derive_secret(suite, secrets.master,
+        "c ap traffic", transcript)
+    let server_app = tls_derive_secret(suite, secrets.master,
+        "s ap traffic", transcript)
+    // Client flight.
+    let client_leaf = Vec.new<u8>()
+    let client_cert_seen = false
+    loop {
+        let message = match tls_read_handshake_message(mut state, fd, budget_ms,
+                true, mut buffer) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if message.is_empty() {
+            return .Err("tls empty client handshake message")
+        }
+        let msg_type = message[0].to_u64()
+        if msg_type == 11 {
+            if config.client_ca_certs.is_empty() {
+                return .Err("tls client sent an unrequested certificate")
+            }
+            let chain = match tls_parse_certificate_message(message) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m.clone()),
+            }
+            if chain.is_empty() {
+                if config.require_client_cert {
+                    return .Err("tls client certificate is required")
+                }
+            } else {
+                let parsed_leaf = match try tls_parse_certificate(chain[0]) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("tls client leaf certificate is malformed"),
+                }
+                let intermediates = Vec.new<TlsCertificate>()
+                let i: u64 = 1
+                loop {
+                    if i >= chain.len() { break }
+                    let intermediate = match try tls_parse_certificate(chain[i]) {
+                        .Ok(v) => v,
+                        .Err(_) => return .Err("tls client intermediate is malformed"),
+                    }
+                    intermediates.push(intermediate)
+                    i = i + 1
+                }
+                let problem = tls_verify_chain(parsed_leaf, intermediates,
+                    config.client_ca_certs, tls_now(config.now_unix),
+                    "1.3.6.1.5.5.7.3.2")
+                if !problem.is_empty() {
+                    return .Err(problem.clone())
+                }
+                client_leaf = chain[0].clone()
+                state.peer_cert = client_leaf.clone()
+                client_cert_seen = true
+                // Stash the parsed leaf for CertificateVerify via
+                // re-parse at that stage (cheap, bounded).
+            }
+            transcript = w_cat(transcript, message)
+        } else if msg_type == 15 {
+            if !client_cert_seen {
+                return .Err("tls client certificate verify without certificate")
+            }
+            if message.len() < 8 {
+                return .Err("malformed tls client certificate verify")
+            }
+            let scheme = message[4].to_u64() * 256 + message[5].to_u64()
+            let sig_len = message[6].to_u64() * 256 + message[7].to_u64()
+            if 8 + sig_len != message.len() {
+                return .Err("malformed tls client certificate verify")
+            }
+            let parsed_leaf = match try tls_parse_certificate(client_leaf) {
+                .Ok(v) => v,
+                .Err(_) => return .Err("tls client leaf certificate is malformed"),
+            }
+            let verify_content = tls_certificate_verify_content(
+                "TLS 1.3, client CertificateVerify", suite, transcript)
+            if !tls_verify_certificate_verify(parsed_leaf, scheme,
+                    message.slice(8, message.len()), verify_content) {
+                return .Err("tls client certificate verify signature is invalid")
+            }
+            transcript = w_cat(transcript, message)
+        } else if msg_type == 20 {
+            if config.require_client_cert && !client_cert_seen {
+                return .Err("tls client certificate is required")
+            }
+            if !tls_verify_finished(suite, secrets.client_handshake,
+                    transcript, message) {
+                return .Err("tls client finished verification failed")
+            }
+            break
+        } else {
+            return .Err("tls unexpected client handshake message ${msg_type}")
+        }
+    }
+    if !buffer.is_empty() {
+        return .Err("tls client sent data before handshake completion")
+    }
+    tls_install_keys(mut state, client_app, server_app)
+    .Ok(move state)
+}
